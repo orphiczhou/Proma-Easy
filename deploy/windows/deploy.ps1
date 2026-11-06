@@ -81,9 +81,11 @@ if ($existing.Count -gt 0) {
 
 # --- 3) copy win-unpacked (no /MIR: keeps backup-* dirs; excludes app-update.yml) --
 Write-Step "Copy win-unpacked -> $Target"
+$robocopy = Join-Path $env:SystemRoot 'System32\robocopy.exe'
 Write-Plan "robocopy /E /XF app-update.yml"
 if ($Execute) {
-  robocopy $Source $Target /E /XF app-update.yml /NFL /NDL /NJH /NJS /NP | Out-Null
+  # 绝对路径调用：从 Git Bash 继承的 PATH 可能不含 System32，裸 robocopy 会 CommandNotFound
+  & $robocopy $Source $Target /E /XF app-update.yml /NFL /NDL /NJH /NJS /NP | Out-Null
   if ($LASTEXITCODE -ge 8) { throw "robocopy failed, exit=$LASTEXITCODE" }
 }
 
