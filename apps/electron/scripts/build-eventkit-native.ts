@@ -7,6 +7,13 @@ import { dirname, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 
+// win-port(T1.2b/G14)：平台检查必须前置——原位置在 execFileSync('node') 之后，
+// 非 macOS + 无 node PATH 的 shell（如 Git Bash）会在 ENOENT 处崩掉，而非优雅跳过。
+if (process.platform !== 'darwin') {
+  console.log('[eventkit-native] skipped (macOS only)')
+  process.exit(0)
+}
+
 const scriptDir = dirname(fileURLToPath(import.meta.url))
 const appDir = resolve(scriptDir, '..')
 const source = resolve(appDir, 'native/eventkit/macos-eventkit-addon.mm')
@@ -19,10 +26,6 @@ const devElectronApp = resolve(appDir, '../../node_modules/electron/dist/Electro
 const devElectronInfo = resolve(devElectronApp, 'Contents/Info.plist')
 const entitlements = resolve(appDir, 'resources/entitlements.mac.plist')
 
-if (process.platform !== 'darwin') {
-  console.log('[eventkit-native] skipped (macOS only)')
-  process.exit(0)
-}
 if (!existsSync(source)) throw new Error(`EventKit addon source not found: ${source}`)
 // CI 不会预热 ~/.cache/node-gyp；按当前 Node 版本拉取一次 header，随后复用缓存。
 if (!existsSync(resolve(nodeApiHeaders, 'node_api.h'))) execFileSync('npx', ['node-gyp', 'install', nodeVersion], { stdio: 'inherit' })
