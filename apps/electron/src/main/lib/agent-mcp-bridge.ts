@@ -311,7 +311,9 @@ let bridgeServer: http.Server | null = null
 export function startMcpHttpBridge(): void {
   if (bridgeServer) return
 
-  const instanceName = process.env.PROMA_INSTANCE_NAME ?? (process.env.PROMA_DEV === '1' ? 'dev' : 'release')
+  // win-port(G1)：PROMA_INSTANCE 优先（与 config-paths 的实例配置目录对齐），
+  // PROMA_INSTANCE_NAME 保留兼容（旧 0.15.7 启动器惯例）。
+  const instanceName = process.env.PROMA_INSTANCE ?? process.env.PROMA_INSTANCE_NAME ?? (process.env.PROMA_DEV === '1' ? 'dev' : 'release')
   const bindHost = process.env.PROMA_BRIDGE_HOST ?? '127.0.0.1'
 
   // token 生成失败不能让 bridge 静默裸奔：绑定 loopback 时继续（等价旧行为），

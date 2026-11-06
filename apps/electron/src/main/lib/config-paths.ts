@@ -16,15 +16,23 @@ import { rmSyncWithRetry } from './fs-retry'
  * 开发模式下返回 '.proma-dev'，正式版本返回 '.proma'。
  *
  * 检测优先级：
- * 1. PROMA_DEV=1 环境变量（显式覆盖）
- * 2. Electron app.isPackaged（未打包 = 开发模式）
- * 3. 兜底 '.proma'
+ * 1. PROMA_INSTANCE 环境变量（win-port G1：按实例隔离，如 dev → '.proma-dev'、
+ *    pro → '.proma-pro'；=dev 与既有 Linux 约定天然兼容）
+ * 2. PROMA_DEV=1 环境变量（显式覆盖）
+ * 3. Electron app.isPackaged（未打包 = 开发模式）
+ * 4. 兜底 '.proma'
  */
 let _configDirName: string | undefined
 
 export function getConfigDirName(): string {
   if (_configDirName === undefined) {
-    if (process.env.PROMA_DEV === '1') {
+    // win-port(G1)：PROMA_INSTANCE 优先。dev/pro 双实例并行时各自独占配置目录，
+    // 避免 agent-sessions.json 等并发写冲突；pro 也不会误写官方 '~/.proma'。
+    // 实例名做白名单清洗，防路径注入；未设置时行为与原逻辑完全一致。
+    const inst = process.env.PROMA_INSTANCE?.replace(/[^a-zA-Z0-9_-]/g, '')
+    if (inst) {
+      _configDirName = `.proma-${inst}`
+    } else if (process.env.PROMA_DEV === '1') {
       _configDirName = '.proma-dev'
     } else {
       try {
@@ -34,10 +42,20 @@ export function getConfigDirName(): string {
         _configDirName = '.proma'
       }
     }
-    const mode = _configDirName === '.proma-dev' ? '开发模式' : '正式版本'
+    const mode =
+      _configDirName === '.proma-dev'
+        ? '开发模式'
+        : _configDirName === '.proma'
+          ? '正式版本'
+          : `实例 ${inst}`
     console.log(`[配置] 配置目录: ~/${_configDirName}/（${mode}）`)
   }
   return _configDirName
+}
+
+/** @internal 仅测试用：重置 getConfigDirName 的模块级缓存。 */
+export function __resetConfigDirNameForTests(): void {
+  _configDirName = undefined
 }
 
 /**
