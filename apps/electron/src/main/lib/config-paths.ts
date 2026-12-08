@@ -13,18 +13,28 @@ import { rmSyncWithRetry } from './fs-retry'
 /**
  * 获取配置目录名称
  *
- * 开发模式下返回 '.proma-dev'，正式版本返回 '.proma'。
+ * 开发模式下返回 '.proma-dev'，正式版本返回 '.proma'；多实例可用 PROMA_INSTANCE 指定独立 profile。
  *
  * 检测优先级：
- * 1. PROMA_DEV=1 环境变量（显式覆盖）
- * 2. Electron app.isPackaged（未打包 = 开发模式）
- * 3. 兜底 '.proma'
+ * 1. PROMA_INSTANCE=<name>（多实例独立 profile，如 easy → `.proma-easy`）
+ * 2. PROMA_DEV=1 环境变量（显式覆盖）
+ * 3. Electron app.isPackaged（未打包 = 开发模式）
+ * 4. 兜底 '.proma'
+ *
+ * W25-fix (2026-12-09)：补回 PROMA_INSTANCE 分支。
+ *   失守背景：本仓源码一直缺该分支，而 0.17.139 打包版的 main.cjs 里是有的；
+ *   导致一旦用源码重建 dist 替换 asar，所有靠 PROMA_INSTANCE 隔离的实例
+ *   （如 D:/Proma-easy-pilot 的 easy）会静默落到 `.proma-dev`，读错 profile 数据。
+ *   分支语义对齐打包版：先 sanitize，空则跳过。
  */
 let _configDirName: string | undefined
 
 export function getConfigDirName(): string {
   if (_configDirName === undefined) {
-    if (process.env.PROMA_DEV === '1') {
+    const inst = process.env.PROMA_INSTANCE?.replace(/[^a-zA-Z0-9_-]/g, '')
+    if (inst) {
+      _configDirName = `.proma-${inst}`
+    } else if (process.env.PROMA_DEV === '1') {
       _configDirName = '.proma-dev'
     } else {
       try {
@@ -34,7 +44,12 @@ export function getConfigDirName(): string {
         _configDirName = '.proma'
       }
     }
-    const mode = _configDirName === '.proma-dev' ? '开发模式' : '正式版本'
+    const mode =
+      _configDirName === '.proma-dev'
+        ? '开发模式'
+        : _configDirName === '.proma'
+          ? '正式版本'
+          : `实例 ${inst}`
     console.log(`[配置] 配置目录: ~/${_configDirName}/（${mode}）`)
   }
   return _configDirName

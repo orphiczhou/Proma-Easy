@@ -789,6 +789,19 @@ export interface AgentSessionMeta {
   automationGraduated?: boolean
   /** 父 Agent 会话 ID（该会话由父 Agent 委派创建时标记） */
   parentSessionId?: string
+  /**
+   * 纯展示用的父会话 ID（2026-12-09，W25-会话树）。
+   *
+   * 专用于「inline 委派」与「树节点会话」——它们应该显示在父会话下面（侧栏会话树），
+   * 但**不能**写 parentSessionId + sourceDelegationId：
+   *   `isDelegationChildSession()`（nanju-router-gate.ts:517-524）用 sourceDelegationId 给
+   *   「L2 委派子会话」豁免 W19 未绑定写保护（可跨阶段写项目目录）。给 AC 审计会话补
+   *   sourceDelegationId 等于让攻防子会话获得项目写权限。
+   *
+   * 语义边界：仅供侧栏树构建（`parentSessionId ?? delegationParentSessionId`），
+   * **不参与**任何权限/写面/归档级联判定。
+   */
+  delegationParentSessionId?: string
   /** 根 Agent 会话 ID（多层委派时用于追溯；当前仅允许一层，预留字段） */
   rootSessionId?: string
   /** 来源委派任务 ID（由 collaboration 工具生成，用于父子会话关联） */

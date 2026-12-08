@@ -78,6 +78,14 @@ export interface CodingTreeBridgeDeps {
   engine: TreeEngineLike
   /** 创建 Agent 会话（默认 agent-session-manager.createAgentSession） */
   createSession: (title: string, channelId: string | undefined, workspaceId: string | undefined, modelId: string | undefined) => CreatedSessionRef
+  /**
+   * 回写会话展示用父链（默认 agent-session-manager.updateAgentSessionMeta）。
+   * 2026-12-09（W25-会话树）：树节点会话（C/A/B）必须写 delegationParentSessionId，
+   * 否则它们以顶层会话身份平铺在侧栏（实测三个 [Tree *] 会话都没有父链）。
+   * 只写**展示字段**，不写 parentSessionId/sourceDelegationId（后者会触发 W19 写保护豁免）。
+   * 可选：测试可不提供（默认实现在此处直接 require，不在调用点判空）。
+   */
+  updateSessionMeta?: (id: string, updates: { delegationParentSessionId?: string }) => void
   /** 删除 Agent 会话（孤儿会话止损，默认 agent-session-manager.deleteAgentSession） */
   deleteSession: (id: string) => void
   /** 读取可用渠道（默认 channel-manager.listChannels） */
@@ -91,6 +99,11 @@ export interface CodingTreeBridgeDeps {
 const defaultDeps: CodingTreeBridgeDeps = {
   engine: treeEngine,
   createSession: (title, channelId, workspaceId, modelId) => createAgentSession(title, channelId, workspaceId, modelId),
+  updateSessionMeta: (id, updates) => {
+    // 延迟 require：avoid 测试环境静态链接（与 tree-engine 同惯例）
+    const mod = require('./agent-session-manager') as typeof import('./agent-session-manager')
+    mod.updateAgentSessionMeta(id, updates)
+  },
   deleteSession: (id) => deleteAgentSession(id),
   getChannels: () => listChannels(),
   telemetry: (workspaceSlug, eventType, payload, projectId) => recordTelemetry(workspaceSlug, eventType, payload, projectId),
@@ -518,6 +531,12 @@ export async function bootstrapCodingTreeForProject(
         input.commanderModelId ?? selection.workerModelId,
       )
       createdSessions.push(cSession.id)
+      // W25-fix：写展示父链（C 的父 = 调度员会话 commanderSessionId）——否则 C 在侧栏平铺
+      try {
+        deps.updateSessionMeta?.(cSession.id, { delegationParentSessionId: commanderSessionId })
+      } catch (err) {
+        console.warn(`[南大树桥] C-commander 展示父链写入失败（不影响建树）: ${describeErr(err)}`)
+      }
       const addC = await engineRun(deps, treesDir, 'leaf', [
         'add', treeId,
         '--json', JSON.stringify({
@@ -559,6 +578,12 @@ export async function bootstrapCodingTreeForProject(
       if (existing) continue // R3 补缺：已有叶子读回复用，不重复建会话
       const session = deps.createSession(spec.title, spec.channel, workspaceId || undefined, spec.model)
       createdSessions.push(session.id)
+      // W25-fix：写展示父链（A/B 的父 = C 会话）——否则两个 worker 在侧栏平铺
+      try {
+        deps.updateSessionMeta?.(session.id, { delegationParentSessionId: commanderSession })
+      } catch (err) {
+        console.warn(`[南大树桥] ${spec.leafId} 展示父链写入失败（不影响建树）: ${describeErr(err)}`)
+      }
       const addRes = await engineRun(deps, treesDir, 'leaf', [
         'add', treeId,
         '--json', JSON.stringify({
@@ -749,10 +774,61 @@ async function finishBootstrap(
 }
 
 /**
+ * 子指挥官（C 层）契约：**分层派发的正确归属**。
+ *
+ * W25-fix (2026-12-09) 根因：旧版把所有指挥动作（建里程碑/下发 5 件套/编排审计）都命令给 **root**，
+ * 而 C-commander 会话创建后从未被发送任何消息（实测 sdkSessionId=None / piSessionFile=None），
+ * 三层结构塔成两层，C 形同虚设。
+ *
+ * 新语义：root 只做「信任锚自证 + 验收把关」，实际指挥由 C 执行。
+ * 本函数产出的文本由 root 用 send_message 原样转发给 C（无需新增宿主依赖）。
+ */
+export function buildSubCommanderPrompt(
+  result: Pick<CodingTreeBootstrapResult, 'treeId' | 'rootLeafId' | 'commanderLeafId' | 'workerLeafId' | 'workerSessionId' | 'auditorLeafId' | 'auditorSessionId'>,
+  selection: Pick<ModelSelection, 'workerModelId' | 'auditorModelId' | 'degraded'>,
+  artifacts: string[],
+): string {
+  const { treeId } = result
+  return [
+    `你是 \`${result.commanderLeafId}\`（树 \`${treeId}\` 的子指挥官，path=C）。root 已把指挥权交给你。`,
+    ``,
+    `## 你要指挥的节点`,
+    `- **编码执行者 A-worker**：\`${result.workerLeafId}\`（session: \`${result.workerSessionId}\`，model: \`${selection.workerModelId ?? '默认模型'}\`）`,
+    `- **独立审计员 B-worker**：\`${result.auditorLeafId}\`（session: \`${result.auditorSessionId}\`，model: \`${selection.auditorModelId ?? '默认模型'}${selection.degraded ? '，⚠️ 异构降级' : ''}\`）`,
+    `- **验收把关方（root）**：\`${result.rootLeafId}\``,
+    `- **前序阶段产出**：${artifacts.length > 0 ? artifacts.map((a) => `\`${a}\``).join('、') : '见项目目录'}`,
+    ``,
+    `## 你的标准动作（严格按序）`,
+    `1. **先给自己建 milestone**（commander 也要有结构骨架）：\`tree_milestone_add(tree_id="${treeId}", leaf_id="${result.commanderLeafId}", id="M1", desc="...", expect_outputs=["..."])\``,
+    `2. **给 A-worker 建 milestone**（expect_outputs 必须非空且是 deliverables/ 下路径）：\`tree_milestone_add(tree_id="${treeId}", leaf_id="${result.workerLeafId}", ...)\``,
+    `3. **给 B-worker 建 milestone**：同样要求，审计类 milestone 的 expect_outputs 指向审计报告`,
+    `4. **向 A-worker 下发 5 件套契约**：\`send_message(session_id="${result.workerSessionId}", ...)\`，随后 \`tree_log_communication\` 留痕`,
+    `5. **向 B-worker 下发审计契约**：\`send_message(session_id="${result.auditorSessionId}", ...)\`，明确要求它先 \`brief_echo\` 回填 alignment`,
+    `6. **A 回报 done event 后**：让 B 做交叉审计并签 \`tree_audit_gate\`（B 必须是独立 session，不能用 A 或你自己）`,
+    `7. **每个 milestone 的 audit_pass 都要由独立 auditor 写**（\`tree_milestone_set_result(audit_session_id=...)\`）`,
+    ``,
+    `## ⚠️ 关键：done event ≠ 验收通过（本次引擎已收紧）`,
+    `- \`tree_event_append(type=done)\` 只代表「声明完成」，**不会**把 status 改成 done`,
+    `- 必须再调 \`tree_leaf_set_status(status="done")\` 才会跑四道硬闸：`,
+    `  milestones 非空 → 每个 milestone audit_pass=true → expect_outputs 真落盘 → audit_gate verdict=pass`,
+    `- 闸门未过时 \`tree_validate\` 会报 \`done_without_gate\`，这是正常中间态，按提示补齐即可`,
+    ``,
+    `## 完成后`,
+    `- \`tree_validate(tree_id="${treeId}")\` 必须返回 0 issue`,
+    `- 然后向 root（\`${result.rootLeafId}\` 的 session）报告收口结果`,
+    ``,
+    `> 工具用法不确定先调 \`tree_help(topic)\`。`, 
+  ].join('\n')
+}
+
+/**
  * 指挥官启动契约（蓝图 §3.2 末段 + tree-commander/tree-worker SKILL 标准动作指引
  * + V10 硬约束，黄-3）。单独导出便于测试断言内容完整性。
  *
  * 背书链（R1 三层结构下的标准链路）：root 自审（trust-anchor）→ root 背书 B → B 背书 A。
+ *
+ * W25-fix (2026-12-09)：本契约现在只覆盖 **root 自己**要干的事，并内嵌 C 段原文要求 root 转发——
+ * 实际建里程碑/派活/编排审计由 C-commander 执行（见 buildSubCommanderPrompt）。
  */
 export function buildCommanderPrompt(
   result: Pick<CodingTreeBootstrapResult, 'treeId' | 'rootLeafId' | 'commanderLeafId' | 'commanderSessionId' | 'workerLeafId' | 'workerSessionId' | 'auditorLeafId' | 'auditorSessionId'>,
@@ -771,16 +847,26 @@ export function buildCommanderPrompt(
     `- **前序阶段产出文档**：${artifacts.length > 0 ? artifacts.map((a) => `\`${a}\``).join('、') : '见项目目录'}`,
     ``,
     `### 下一步标准动作（严格遵循 tree-commander / tree-worker SKILL）：`,
-    `1. 为 Worker 添加里程碑：\`mcp__tree__tree_milestone_add(tree_id="${treeId}", leaf_id="${result.workerLeafId}", ...)\`（expect_outputs 不能为空，建议用 \`<trees>/${treeId}/deliverables/\` 下路径）`,
-    `2. 向 Worker 下发 5 件套契约：\`mcp__session__send_message(session_id="${result.workerSessionId}", ...)\`，随后调用 \`mcp__tree__tree_log_communication\` 留痕`,
-    `3. Worker 回报 \`brief_echo\` 后才可判 \`done\`（DbC 硬门禁）；审计维度参考 tree-auditor SKILL §14（C1-C4 + A1/A2）`,
-    `4. Worker 声明完成后，派遣独立 Auditor（\`${result.auditorSessionId}\`）交叉验证并签发 \`mcp__tree__tree_audit_gate\``,
+    `0. **⚠️ 第一步：把指挥权交给 C 层。** 用 \`mcp__session__send_message(session_id="${result.commanderSessionId}", message=<下方「C 层契约」全文>)\` 把整段原文发给子指挥官，\`mcp__tree__tree_log_communication\` 留痕。`,
+    `   **不要自己兼任 C**——你只做修得锚自证与最终验收把关；C 已建会话但从未收过指令，目前是空会话。`,
+    `1. **自己写 done 事件**：\`tree_event_append(tree_id="${treeId}", leaf_id="${result.rootLeafId}", type=done, --json '{"self_check":"[{\\"item\\":\\"...\\",\\"pass\\":true}]"}')\`（self_check 非空且至少一项 pass），引擎自动升级 audit_gate=pass（trust-anchor 自审，全树唯一允许的自审）`,
+    `2. 等 C 回报收口后，核对：\`tree_validate(tree_id="${treeId}")\` 必须 0 issue（含全部 leaf status=done、milestone audit_pass=true）`,
+    `3. 如有漏项，把具体缺项发回给 C（\`${result.commanderSessionId}\`）让它补齐，**不要自己代写其他 leaf 的 done 或 audit_pass**`,
+    ``,
+    `### 你要转发的「C 层契约」全文（原样复制，不要改写）`,
+    '```',
+    buildSubCommanderPrompt(result, selection, artifacts),
+    '```',
     ``,
     `### ⚠️ V10 硬约束（违反将被引擎拦截）：`,
-    `1. **root 取信链**：root 叶须先自己写 done 事件（\`tree_event_append type=done\`，self_check 非空且至少一项 pass）→ 引擎自动升级 audit_gate=pass（trust-anchor 自审放行，这是全树唯一允许的自审）`,
-    `2. **Auditor 背书前置**：\`${result.auditorLeafId}\` 需经历 brief_echo（alignment + auditor_session_id=root）→ done → 被 root 背书 audit_gate=pass 之后，才有资格背书他人（auditor 自身必须 done + own gate=pass）`,
-    `3. **Worker 禁自评**：\`${result.workerLeafId}\` 的 alignment 只能由独立 Auditor（B）在 brief_echo 事件中回填；root/Worker 自评会被 E_ALIGNMENT_NOT_VERIFIED 拒绝`,
-    `4. **背书链标准顺序**：root 背书 \`${result.auditorLeafId}\` → \`${result.auditorLeafId}\` 背书 \`${result.workerLeafId}\`（引擎禁止 auditor=added_by，A/B 的 added_by 是 C 会话，故 root 与 B 均有背书资格）`,
+    `1. **done event ≠ 验收通过**：\`tree_event_append(type=done)\` 只记「声明完成」，**不再**自动把 status 改成 done。`,
+    `   必须再调 \`tree_leaf_set_status(status="done")\` 才会跑四道硬闸（milestones 非空 / 每个 milestone audit_pass=true / expect_outputs 真落盘 / audit_gate=pass）。`,
+    `   \`tree_validate\` 报 \`done_without_gate\` 是正常中间态，按提示补齐后再 set-status。`,
+    `2. **root 取信链**：root 只给自己写 done 事件（trust-anchor 自审放行，全树唯一允许的自审），**不要给其他 leaf 写 done**`,
+    `3. **Auditor 背书前置**：\`${result.auditorLeafId}\` 需经历 brief_echo（alignment + auditor_session_id=root）→ done → own gate=pass 之后，才有资格背书他人`,
+    `4. **Worker 禁自评**：\`${result.workerLeafId}\` 的 alignment 只能由独立 Auditor（B）在 brief_echo 事件中回填；root/Worker 自评会被 E_ALIGNMENT_NOT_VERIFIED 拒绝`,
+    `5. **背书链标准顺序**：root 背书 \`${result.auditorLeafId}\` → \`${result.auditorLeafId}\` 背书 \`${result.workerLeafId}\`（引擎禁止 auditor=added_by，A/B 的 added_by 是 C 会话，故 root 与 B 均有背书资格）`,
+    `6. **caller 身份已落账**：每条 event 记 \`caller_session_id\`，审计会比对「done 写入者 === leaf owner」，代写会被 E_BORROWED_IDENTITY 拒绝。`,
     ``,
     `> 工具用法不确定时先调 \`mcp__tree__tree_help(topic)\`；错误返回会自动附 help_topic 引用。`,
   ]

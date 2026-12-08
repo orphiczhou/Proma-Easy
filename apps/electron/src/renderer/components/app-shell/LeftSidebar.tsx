@@ -326,7 +326,18 @@ interface AgentProjectGroup {
 
 interface AgentSessionTreeItem {
   session: AgentSessionMeta
+  /** 直接子会话（保留字段：既有渲染/聚合/测试大量引用） */
   childSessions: AgentSessionMeta[]
+  /**
+   * 递归子树（2026-12-09，W25-会话树）。
+   *
+   * 旧实现对「孙会话」既不入 roots 也不入任何 childSessions，会被静默丢弃——
+   * 导至 AC 审计等三级会话必须靠「缺字段被当 root」才勉强显示，一旦补对父链反而从侧栏消失。
+   * 现改为全量递归：每层都是同样的 TreeItem 形状。
+   */
+  children: AgentSessionTreeItem[]
+  /** 被渲染上限截断的子节点数（>0 时渲染「另有 N 个未显示」注记，不静默丢弃） */
+  truncatedChildCount?: number
 }
 
 /** 合成「自动任务」虚拟项目组的工作区 ID（不对应真实 workspace，仅用于聚合自动任务会话） */
@@ -507,28 +518,65 @@ export function isNanjuProxySession(session: AgentSessionMeta): boolean {
 export function buildAgentSessionTrees(sessions: AgentSessionMeta[]): AgentSessionTreeItem[] {
   const sessionIds = new Set(sessions.map((session) => session.id))
   const childrenByParentId = new Map<string, AgentSessionMeta[]>()
-  const roots: AgentSessionMeta[] = []
+  const parentOf = new Map<string, string>()
 
   for (const session of sessions) {
     if (isNanjuProxySession(session)) continue
-    if (
-      isDelegatedChildSession(session)
-      && session.parentSessionId
-      && sessionIds.has(session.parentSessionId)
-    ) {
-      const children = childrenByParentId.get(session.parentSessionId) ?? []
-      children.push(session)
-      childrenByParentId.set(session.parentSessionId, children)
-      continue
-    }
-
-    roots.push(session)
+    const parentId = childParentIdOf(session)
+    // 父必须在同一批 sessions 里（跨 workspace 的父不算，退回 root）；不能自指
+    if (!parentId || parentId === session.id || !sessionIds.has(parentId)) continue
+    if (!isTreeChildSession(session)) continue
+    parentOf.set(session.id, parentId)
+    const children = childrenByParentId.get(parentId) ?? []
+    children.push(session)
+    childrenByParentId.set(parentId, children)
   }
 
-  return roots.map((session) => ({
-    session,
-    childSessions: childrenByParentId.get(session.id) ?? [],
-  }))
+  // 防环：沿 parentOf 上行，遇到已在链上的 id 就断开（脏数据不把整棵树搞崩）
+  for (const session of sessions) {
+    let cursor: string | undefined = parentOf.get(session.id)
+    const seen = new Set<string>([session.id])
+    while (cursor) {
+      if (seen.has(cursor)) { parentOf.delete(session.id); break }
+      seen.add(cursor)
+      cursor = parentOf.get(cursor)
+    }
+  }
+
+  const build = (session: AgentSessionMeta, depth: number): AgentSessionTreeItem => {
+    const direct = depth >= MAX_SESSION_TREE_DEPTH
+      ? []
+      : (childrenByParentId.get(session.id) ?? [])
+    const capped = direct.slice(0, MAX_SESSION_TREE_CHILDREN)
+    return {
+      session,
+      childSessions: capped,
+      children: capped.map((child) => build(child, depth + 1)),
+      ...(direct.length > capped.length ? { truncatedChildCount: direct.length - capped.length } : {}),
+    }
+  }
+
+  return sessions
+    .filter((session) => !isNanjuProxySession(session) && !parentOf.has(session.id))
+    .map((session) => build(session, 0))
+}
+
+/** 会话树最大嵌套层数（与 dsh-session-tree 的 MAX_DEPTH 对齐；超出后不再展开子节点） */
+const MAX_SESSION_TREE_DEPTH = 8
+/** 单层最大渲染子节点数（超出以注记行提示，不静默丢弃） */
+const MAX_SESSION_TREE_CHILDREN = 300
+
+/**
+ * 展示用父会话 ID：优先真实委派父链，回退纯展示字段。
+ * 纯展示字段专供 inline 委派与树节点会话（它们不能写 sourceDelegationId，否则会获得 W19 写保护豁免）。
+ */
+function childParentIdOf(session: AgentSessionMeta): string | undefined {
+  return session.parentSessionId ?? session.delegationParentSessionId
+}
+
+/** 是否应嵌到父会话下（协作委派子会话 或 带展示父链的 inline/树节点会话） */
+function isTreeChildSession(session: AgentSessionMeta): boolean {
+  return isDelegatedChildSession(session) || !!session.delegationParentSessionId
 }
 
 function getDelegatedChildStatus(
@@ -544,9 +592,11 @@ function getSessionTreeStatus(
   item: AgentSessionTreeItem,
   agentIndicatorMap: Map<string, SessionIndicatorStatus>,
 ): SessionIndicatorStatus {
-  const statuses = [
+  const statuses: SessionIndicatorStatus[] = [
     agentIndicatorMap.get(item.session.id) ?? 'idle',
     ...item.childSessions.map((session) => getDelegatedChildStatus(session, agentIndicatorMap)),
+    // 递归：孙会话的状态也要纳入聚合（否则三层树只看两层）
+    ...item.children.map((child) => getSessionTreeStatus(child, agentIndicatorMap)),
   ]
 
   if (statuses.includes('blocked')) return 'blocked'
@@ -561,16 +611,18 @@ function countCompletedDelegatedChildren(childSessions: AgentSessionMeta[]): num
 
 function treeContainsSessionId(item: AgentSessionTreeItem, sessionId: string | null): boolean {
   if (!sessionId) return false
-  return item.session.id === sessionId || item.childSessions.some((session) => session.id === sessionId)
+  if (item.session.id === sessionId) return true
+  // 递归穿透：孙会话被选中时也必须能定位到（否则该会话会从侧栏消失）
+  return item.children.some((child) => treeContainsSessionId(child, sessionId))
 }
 
 function getDirectDelegatedChildren(
   sessions: AgentSessionMeta[],
   parentSessionId: string,
 ): AgentSessionMeta[] {
+  // W25-会话树：除了协作委派子会话，也要包含带展示父链的 inline/树节点会话
   return sessions.filter((session) => (
-    session.parentSessionId === parentSessionId
-    && !!session.sourceDelegationId
+    childParentIdOf(session) === parentSessionId && isTreeChildSession(session)
   ))
 }
 
@@ -582,10 +634,11 @@ function collectDelegatedSessionTreeIds(sessions: AgentSessionMeta[], rootSessio
     changed = false
     for (const session of sessions) {
       if (ids.has(session.id)) continue
-      // 与主进程迁移逻辑保持一致：只处理协作委派子会话。
-      if (!session.sourceDelegationId) continue
+      // 与主进程迁移逻辑保持一致：协作委派子会话 或 带展示父链的 inline/树节点会话
+      if (!isTreeChildSession(session)) continue
+      const parentId = childParentIdOf(session)
       if (
-        (session.parentSessionId && ids.has(session.parentSessionId))
+        (parentId && ids.has(parentId))
         || session.rootSessionId === rootSessionId
       ) {
         ids.add(session.id)
@@ -1049,19 +1102,29 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
     [agentSessions, viewMode, draftSessionIds]
   )
 
-  const pinnedAgentSessionTrees = React.useMemo<AgentSessionTreeItem[]>(
-    () => pinnedAgentSessions.map((session) => ({
-      session,
-      childSessions: getDirectDelegatedChildren(agentSessions, session.id).filter((child) => (
-        !child.archived
-        && !draftSessionIds.has(child.id)
-        && !isHiddenAutomationSession(child)
-        // v2.4 F2-7：置顶母会话收纳的子会话不含代理会话（幽灵会话不露出）
-        && !isNanjuProxySession(child)
-      )),
-    })),
-    [agentSessions, draftSessionIds, pinnedAgentSessions],
-  )
+  const pinnedAgentSessionTrees = React.useMemo<AgentSessionTreeItem[]>(() => {
+    const visible = (child: AgentSessionMeta): boolean => (
+      !child.archived
+      && !draftSessionIds.has(child.id)
+      && !isHiddenAutomationSession(child)
+      // v2.4 F2-7：置顶母会话收纳的子会话不含代理会话（幽灵会话不露出）
+      && !isNanjuProxySession(child)
+    )
+    // W25-会话树：pinned 树同样支持任意层（先前只取一层直接子）
+    const buildPinned = (session: AgentSessionMeta, depth: number): AgentSessionTreeItem => {
+      const direct = depth >= MAX_SESSION_TREE_DEPTH
+        ? []
+        : getDirectDelegatedChildren(agentSessions, session.id).filter(visible)
+      const capped = direct.slice(0, MAX_SESSION_TREE_CHILDREN)
+      return {
+        session,
+        childSessions: capped,
+        children: capped.map((child) => buildPinned(child, depth + 1)),
+        ...(direct.length > capped.length ? { truncatedChildCount: direct.length - capped.length } : {}),
+      }
+    }
+    return pinnedAgentSessions.map((session) => buildPinned(session, 0))
+  }, [agentSessions, draftSessionIds, pinnedAgentSessions])
 
   /** 对话按日期分组（根据 viewMode 过滤归档状态，排除 draft） */
   const conversationGroups = React.useMemo(
@@ -2711,7 +2774,8 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
         const childCount = item.childSessions.length
         const rowStatus = getSessionTreeStatus(item, agentIndicatorMap)
         const treeActive = treeContainsSessionId(item, activeSessionId)
-        const activeChildVisible = item.childSessions.some((child) => child.id === activeSessionId)
+        // W25-会话树：孙会话被选中时父链也要自动展开（否则选中项不可见）
+        const activeChildVisible = !!activeSessionId && flattenChildItems(item.children).some(({ item: n }) => n.session.id === activeSessionId)
         const expandedChildren = expandedDelegationParentIds.has(item.session.id)
           || (activeChildVisible && !collapsedDelegationParentIds.has(item.session.id))
         rows.push({
@@ -2748,18 +2812,37 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
           ),
         })
         if (expandedChildren) {
-          for (const childSession of item.childSessions) {
+          // W25-会话树：递归展平任意层（含孙会话）
+          for (const { item: childNode, depth } of flattenChildItems(item.children)) {
+            if (childNode.truncatedChildCount) {
+              rows.push({
+                id: `agent-archived-trunc-${childNode.session.id}-${depth}`,
+                estimateSize: 22,
+                content: (
+                  <div
+                    className="text-[11px] text-muted-foreground/70 px-2 py-0.5"
+                    style={{ marginLeft: 24 + depth * CHILD_INDENT_PX }}
+                  >
+                    另有 {childNode.truncatedChildCount} 个未显示
+                  </div>
+                ),
+              })
+              continue
+            }
             rows.push({
-              id: `agent-archived-child-${childSession.id}`,
+              id: `agent-archived-child-${childNode.session.id}`,
               estimateSize: 34,
               content: (
-                <div className="ml-6 border-l border-foreground/10 pl-2 pr-3">
+                <div
+                  className="ml-6 border-l border-foreground/10 pl-2 pr-3"
+                  style={{ marginLeft: 24 + depth * CHILD_INDENT_PX }}
+                >
                   <DelegatedChildSessionItem
-                    session={childSession}
+                    session={childNode.session}
                     activeSessionId={activeSessionId}
                     agentIndicatorMap={agentIndicatorMap}
                     relativeTimeNow={relativeTimeNow}
-                    workspaceName={childSession.workspaceId ? workspaceNameMap.get(childSession.workspaceId) : undefined}
+                    workspaceName={childNode.session.workspaceId ? workspaceNameMap.get(childNode.session.workspaceId) : undefined}
                     onSelect={handleSelectAgentSession}
                     onRequestDelete={handleRequestDelete}
                     onRequestMove={handleRequestMove}
@@ -2792,7 +2875,8 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       const childCount = item.childSessions.length
       const rowStatus = getSessionTreeStatus(item, agentIndicatorMap)
       const treeActive = treeContainsSessionId(item, activeSessionId)
-      const activeChildVisible = item.childSessions.some((child) => child.id === activeSessionId)
+      // W25-会话树：孙会话被选中时父链也要自动展开（否则选中项不可见）
+        const activeChildVisible = !!activeSessionId && flattenChildItems(item.children).some(({ item: n }) => n.session.id === activeSessionId)
       const expandedChildren = expandedDelegationParentIds.has(item.session.id)
         || (activeChildVisible && !collapsedDelegationParentIds.has(item.session.id))
 
@@ -2836,23 +2920,40 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
       })
 
       if (childCount > 0 && expandedChildren) {
-        for (const childSession of item.childSessions) {
+        // W25-会话树：递归展平任意层（含孙会话）
+        for (const { item: childNode, depth } of flattenChildItems(item.children)) {
+          if (childNode.truncatedChildCount) {
+            rows.push({
+              id: `agent-trunc-${childNode.session.id}-${depth}`,
+              estimateSize: 22,
+              content: (
+                <div
+                  className="text-[11px] text-muted-foreground/70 px-2 py-0.5"
+                  style={{ marginLeft: 28 + depth * CHILD_INDENT_PX }}
+                >
+                  另有 {childNode.truncatedChildCount} 个未显示
+                </div>
+              ),
+            })
+            continue
+          }
           rows.push({
-            id: `agent-child-${childSession.id}`,
+            id: `agent-child-${childNode.session.id}`,
             estimateSize: 34,
             content: (
               <div
                 className="ml-7 border-l border-foreground/10 pl-2"
+                style={{ marginLeft: 28 + depth * CHILD_INDENT_PX }}
                 onDragOver={projectWorkspaceId ? (event) => handleProjectDragOver(event, projectWorkspaceId) : undefined}
                 onDragLeave={projectWorkspaceId ? handleProjectDragLeave : undefined}
                 onDrop={projectWorkspaceId ? (event) => handleProjectDrop(event, projectWorkspaceId) : undefined}
               >
                 <DelegatedChildSessionItem
-                  session={childSession}
+                  session={childNode.session}
                   activeSessionId={activeSessionId}
                   agentIndicatorMap={agentIndicatorMap}
                   relativeTimeNow={relativeTimeNow}
-                  workspaceName={isAutomationGroup && childSession.workspaceId ? workspaceNameMapForRow?.get(childSession.workspaceId) : undefined}
+                  workspaceName={isAutomationGroup && childNode.session.workspaceId ? workspaceNameMapForRow?.get(childNode.session.workspaceId) : undefined}
                   onSelect={handleSelectAgentSession}
                   onRequestDelete={handleRequestDelete}
                   onRequestMove={handleRequestMove}
@@ -4431,6 +4532,35 @@ interface DelegatedChildSessionItemProps {
   onToggleArchive: (id: string) => Promise<void>
 }
 
+/**
+ * 把递归子树拍平成「一行一节点 + 深度」，供虚拟列表使用。
+ *
+ * 2026-12-09（W25-会话树）：侧栏原先只有两层（root + childSessions），孙会话（如 AC 审计的
+ * 再下一层）既不入 roots 也不入 childSessions，会被静默丢弃。现改为任意层递归。
+ * 注：虚拟列表要求扁平数组，所以不能直接递归渲染组件。
+ */
+function flattenChildItems(
+  items: AgentSessionTreeItem[],
+  startDepth = 0,
+): Array<{ item: AgentSessionTreeItem; depth: number }> {
+  const out: Array<{ item: AgentSessionTreeItem; depth: number }> = []
+  const walk = (list: AgentSessionTreeItem[], depth: number): void => {
+    for (const node of list) {
+      out.push({ item: node, depth })
+      if (node.children.length > 0) walk(node.children, depth + 1)
+      if (node.truncatedChildCount) {
+        // 占位行：由调用方渲染「另有 N 个未显示」注记（不静默丢弃）
+        out.push({ item: { session: node.session, childSessions: [], children: [], truncatedChildCount: node.truncatedChildCount }, depth: depth + 1 })
+      }
+    }
+  }
+  walk(items, startDepth)
+  return out
+}
+
+/** 子节点缩进（每层 16px；dsh-session-tree 用 13px，这里跟随侧栏字号调大一点） */
+const CHILD_INDENT_PX = 16
+
 const DelegatedChildSessionItem = React.memo(function DelegatedChildSessionItem({
   session,
   activeSessionId,
@@ -4870,7 +5000,8 @@ const AgentProjectGroupItem = React.memo(function AgentProjectGroupItem({
                 const childCount = item.childSessions.length
                 const rowStatus = getSessionTreeStatus(item, agentIndicatorMap)
                 const treeActive = treeContainsSessionId(item, activeSessionId)
-                const activeChildVisible = item.childSessions.some((child) => child.id === activeSessionId)
+                // W25-会话树：孙会话被选中时父链也要自动展开（否则选中项不可见）
+        const activeChildVisible = !!activeSessionId && flattenChildItems(item.children).some(({ item: n }) => n.session.id === activeSessionId)
                 const expandedChildren = expandedDelegationParentIds.has(item.session.id)
                   || (activeChildVisible && !collapsedDelegationParentIds.has(item.session.id))
 
@@ -4904,22 +5035,34 @@ const AgentProjectGroupItem = React.memo(function AgentProjectGroupItem({
 
                     {childCount > 0 && expandedChildren && (
                       <div className="ml-3 border-l border-foreground/10 pl-2 flex flex-col gap-0.5">
-                        {item.childSessions.map((childSession) => (
-                          <DelegatedChildSessionItem
-                            key={childSession.id}
-                            session={childSession}
-                            activeSessionId={activeSessionId}
-                            agentIndicatorMap={agentIndicatorMap}
-                            relativeTimeNow={relativeTimeNow}
-                            workspaceName={isAutomationGroup && childSession.workspaceId ? workspaceNameMap?.get(childSession.workspaceId) : undefined}
-                            onSelect={onSelectSession}
-                            onRequestDelete={onRequestDelete}
-                            onRequestMove={onRequestMove}
-                            onRename={onRename}
-                            onTogglePin={onTogglePin}
-                            onToggleStar={onToggleStar}
-                            onToggleArchive={onToggleArchive}
-                          />
+                        {/* W25-会话树：递归展平任意层（含孙会话）；truncatedChildCount 渲染注记行不静默丢弃 */}
+                        {flattenChildItems(item.children).map(({ item: childNode, depth }) => (
+                          childNode.truncatedChildCount ? (
+                            <div
+                              key={`trunc-${childNode.session.id}-${depth}`}
+                              className="text-[11px] text-muted-foreground/70 px-2 py-0.5"
+                              style={{ marginLeft: depth * CHILD_INDENT_PX }}
+                            >
+                              另有 {childNode.truncatedChildCount} 个未显示
+                            </div>
+                          ) : (
+                            <div key={childNode.session.id} style={{ marginLeft: depth * CHILD_INDENT_PX }}>
+                              <DelegatedChildSessionItem
+                                session={childNode.session}
+                                activeSessionId={activeSessionId}
+                                agentIndicatorMap={agentIndicatorMap}
+                                relativeTimeNow={relativeTimeNow}
+                                workspaceName={isAutomationGroup && childNode.session.workspaceId ? workspaceNameMap?.get(childNode.session.workspaceId) : undefined}
+                                onSelect={onSelectSession}
+                                onRequestDelete={onRequestDelete}
+                                onRequestMove={onRequestMove}
+                                onRename={onRename}
+                                onTogglePin={onTogglePin}
+                                onToggleStar={onToggleStar}
+                                onToggleArchive={onToggleArchive}
+                              />
+                            </div>
+                          )
                         ))}
                       </div>
                     )}

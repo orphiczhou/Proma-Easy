@@ -1099,13 +1099,25 @@ function startDelegation(
     // v2.4（D7 §4）：inline 代理委派写最小 meta——仅 {nanjuProxy:true}，不写
     // sourceDelegationId（避免 W19 未绑定写豁免扩散到普通 inline 会话）；路由门禁
     // 首分支（isNanjuProxySession）据此走代理工具面白名单（思考/WebSearch/WebFetch/Read/LS）。
+    // 2026-12-09：代理会话在侧栏**完全不显示**（isNanjuProxySession 在树构建时 continue），
+    // 所以不写 delegationParentSessionId。
     updateAgentSessionMeta(child.id, { nanjuProxy: true })
   } else if (slot) {
     // R3：inline（非代理）委派同样写 delegationSlot meta——视觉验证者按 prompt 要求走
     // inline:true，若只在 !inlineMode 写 meta，该槽位在 inline 路径永远写不进去（自相矛盾）。
     // 与 record.slot 保持同一事实：仅在内部 slot 存在时写，不新增其他 meta 字段。
     // B-a：updateAgentSessionMeta 白名单已含 delegationSlot，类型桥接已删除。
-    updateAgentSessionMeta(child.id, { delegationSlot: slot })
+    // W25-fix (2026-12-09)：**同时写纯展示父链** delegationParentSessionId——否则 AC 审计/视觉
+    // 验证等 inline 子会话会以顶层会话身份泄漏到侧栏（用户实测 8 个 AC 会话全部平铺）。
+    // 注意：只写展示字段，**不写** parentSessionId/sourceDelegationId（后者会给 L2 子会话豁免
+    // W19 未绑定写保护，等于给攻防子会话开项目写权限，源码 :1099-1101 已明确否决）。
+    updateAgentSessionMeta(child.id, {
+      delegationSlot: slot,
+      delegationParentSessionId: ctx.sessionId,
+    })
+  } else if (inlineMode) {
+    // 无 slot 的普通 inline 委派：同样需要展示父链，否则平铺。
+    updateAgentSessionMeta(child.id, { delegationParentSessionId: ctx.sessionId })
   }
 
   const record: DelegationRecord = {
