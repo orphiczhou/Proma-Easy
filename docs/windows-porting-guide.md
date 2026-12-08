@@ -1,6 +1,6 @@
 # Windows 移植与构建指南
 
-> 适用版本：Proma v0.17.139（分支 `p1-quick-engineering`）｜整理：2026-12-08 GMT+8
+> 适用版本：Proma v0.17.139 起（本文修订于 v0.17.141；分支 `p1-quick-engineering`）｜整理：2026-12-08 GMT+8
 > 基线：Linux 环境完成构建链核验；Windows 实机步骤依据 `.github/workflows/release.yml` 的 `windows-latest` job 与仓库内跨平台脚本整理，尚未在 Windows 实机完成端到端验收。
 
 本文面向从 GitHub 获取本仓库、希望在 Windows 上运行或二次开发的用户，重点说明**构建链、平台差异，以及任务树（Task Tree）相关模块的入口与数据位置**。
@@ -248,5 +248,6 @@ bun run dist:win
 
 - 工程规则与提交规范：[AGENTS.md](../AGENTS.md)
 - 项目资料索引：[Agent.md](../Agent.md)
+- Windows 移植建议（分阶段路线与改造优先级）：[Windows移植建议-20261208.md](./reports/2026-12-08-windows-porting/Windows移植建议-20261208.md)
 - 打包配置：[apps/electron/electron-builder.yml](../apps/electron/electron-builder.yml)
 - 发布流水线：[.github/workflows/release.yml](../.github/workflows/release.yml)
