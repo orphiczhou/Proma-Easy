@@ -1,5 +1,11 @@
 # 恢复工作状态提示词 · PromaEasy Phase 1 硬化 + E2E 真流程
 
+> **⚡ 2026-12-08 GMT+8 追加（Windows 移植准备，HEAD `a97c15e6` / v0.17.139）**
+> 本轮完成 Windows 构建链跨平台收口与文档：`build:resources` 改为 Bun 脚本（原 `cp -r ... 2>/dev/null || true` 在 Windows 会中断 build 链）；`sync-runtime-deps` 改用 `path.isAbsolute` 识别 Windows 绝对 junction；新增 `.gitattributes` 统一 LF 并标记二进制资源。
+> 任务树模块链路已核验完整入库：`tree-engine.cjs` / `tree-mcp-tools.ts` / `tree-view-ipc.ts` / `TreeViewPanel.tsx` / 4 个默认 tree Skills / `nanju-coding-tree-bridge.ts`；远程 `easy/p1-quick-engineering` 可检索到全部文件。
+> Windows 指南：`docs/windows-porting-guide.md`。已知硬限制：win32 下 nanju browser-url 工程服务被 `validateEngineeringServiceEnvironment` 主动阻断（Job Object 未实现），非配置问题。
+> 验证：`bun run electron:build` 通过；tree 相关 32 tests pass；`bun run typecheck` 通过。Windows 实机 `dist:win` 尚待验证。
+>
 > **⚡ 2026-11-04 05:40 追加（E2E 二轮结果，覆盖下方 E2E 相关结论）**
 > HEAD `68940011`，版本 **v0.17.138**（dev 实例已部署重启）。
 > F-1 已解决（override 层三阶段缺 acDefender 的配置错配，非代码）；
