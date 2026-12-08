@@ -1,6 +1,6 @@
 {
   "name": "@proma/electron",
-  "version": "0.17.138",
+  "version": "0.17.139",
   "description": "Proma next gen ai software with general agents - Electron App",
   "productName": "Proma",
   "homepage": "https://github.com/ErlichLiu/Proma",
@@ -24,7 +24,7 @@
     "watch:agent-runtime": "esbuild src/utility/agent-runtime.ts --bundle --platform=node --format=cjs --outfile=dist/agent-runtime.cjs --external:electron --external:@earendil-works/pi-coding-agent --external:@earendil-works/pi-agent-core --external:@earendil-works/pi-ai --external:sharp --watch=forever",
     "watch:preload": "esbuild src/preload/index.ts --bundle --platform=node --format=cjs --outfile=dist/preload.cjs --external:electron --watch=forever",
     "build:renderer": "vite build",
-    "build:resources": "cp -r resources dist/ 2>/dev/null || true",
+    "build:resources": "bun run scripts/copy-resources.ts",
     "build:agent-island-native": "bun run scripts/build-agent-island-native.ts",
     "build:eventkit-native": "bun run scripts/build-eventkit-native.ts",
     "build:native-helpers": "bun run build:agent-island-native && bun run build:eventkit-native",

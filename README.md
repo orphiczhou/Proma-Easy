@@ -183,7 +183,7 @@ Pi 运行时在主进程中作为 esbuild external 依赖运行。`apps/electron
 - `electron-builder.yml` 保留 Pi native addon 所需的 `asarUnpack` 规则。
 - 在目标平台测试 `bun run dist:fast` 后，验证 Pi Agent 可以启动、调用工具和恢复会话。
 
-更完整的工程约定见 [AGENTS.md](./AGENTS.md)。
+更完整的工程约定见 [AGENTS.md](./AGENTS.md)。Windows 环境下的依赖安装、开发、打包与任务树模块说明见 [Windows 移植与构建指南](./docs/windows-porting-guide.md)。
 
 ## 贡献
 

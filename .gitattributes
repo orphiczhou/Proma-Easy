@@ -1,0 +1,47 @@
+# 统一换行符，避免 Windows 检出 CRLF 后破坏 shell 脚本、esbuild/TS 工具链和哈希校验。
+* text=auto eol=lf
+
+# 必须保持 LF 的可执行脚本（Git for Windows 下也强制 LF）
+*.sh text eol=lf
+*.command text eol=lf
+*.py text eol=lf
+*.cjs text eol=lf
+*.mjs text eol=lf
+
+# 二进制资源：禁止换行转换与文本 diff
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.icns binary
+*.bmp binary
+*.tiff binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.eot binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.tgz binary
+*.7z binary
+*.dmg binary
+*.exe binary
+*.msi binary
+*.AppImage binary
+*.deb binary
+*.rpm binary
+*.node binary
+*.so binary
+*.dylib binary
+*.dll binary
+*.asar binary
+*.mp4 binary
+*.mp3 binary
+*.wav binary
+*.docx binary
+*.xlsx binary
+*.pptx binary

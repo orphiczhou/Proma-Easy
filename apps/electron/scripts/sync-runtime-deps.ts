@@ -8,7 +8,7 @@
  */
 
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, readdirSync, realpathSync, rmSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 
 interface PackageManifest {
   name?: string
@@ -205,7 +205,9 @@ function assertNoAbsoluteSymlinks(dir: string): void {
       const stat = lstatSync(fullPath)
       if (stat.isSymbolicLink()) {
         const target = readlinkSync(fullPath)
-        if (target.startsWith('/')) offenders.push(fullPath)
+        // 仅识别 POSIX 绝对路径会在 Windows 漏掉 `C:\\...` / UNC junction，
+        // 导致打包后模块解析失效却不报错。isAbsolute 使用宿主平台语义。
+        if (isAbsolute(target)) offenders.push(fullPath)
         continue
       }
       if (stat.isDirectory()) stack.push(fullPath)
