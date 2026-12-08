@@ -92,13 +92,18 @@ const pingHandlers = {
 }
 
 /** 启动一个绑定指定地址的 bridge（端口 0 由系统分配） */
-async function startBridge(host: string, token: string | null): Promise<{ server: http.Server; port: number }> {
+async function startBridge(
+  host: string,
+  token: string | null,
+  allowUnauthenticated = false,
+): Promise<{ server: http.Server; port: number }> {
   const server = await createBridgeHttpServer({
     handlers: pingHandlers,
     port: 0,
     host,
     instanceName: 'test-next04',
     token,
+    allowUnauthenticated,
   })
   const addr = server.address()
   const port = addr && typeof addr === 'object' ? addr.port : 0
@@ -217,6 +222,42 @@ describe('鉴权判定分支', () => {
       remoteAddress: '127.0.0.1',
       bindHost: '127.0.0.1',
       expectedToken: token,
+      origin: 'https://evil.example',
+    })
+    expect(decision.allowed).toBe(false)
+    expect(decision.status).toBe(403)
+  })
+
+  test('显式无鉴权 LAN 模式：非 loopback 来源无 token 放行', () => {
+    const decision = evaluateBridgeAuth({
+      providedToken: null,
+      remoteAddress: '192.168.1.20',
+      bindHost: '0.0.0.0',
+      expectedToken: token,
+      allowUnauthenticated: true,
+    })
+    expect(decision.allowed).toBe(true)
+  })
+
+  test('无鉴权模式不影响 loopback 来源：loopback + 0.0.0.0 绑定无 token 仍 401', () => {
+    expect(
+      evaluateBridgeAuth({
+        providedToken: null,
+        remoteAddress: '127.0.0.1',
+        bindHost: '0.0.0.0',
+        expectedToken: token,
+        allowUnauthenticated: true,
+      }).allowed,
+    ).toBe(false)
+  })
+
+  test('无鉴权 LAN 模式仍拒绝浏览器 Origin（403）', () => {
+    const decision = evaluateBridgeAuth({
+      providedToken: null,
+      remoteAddress: '192.168.1.20',
+      bindHost: '0.0.0.0',
+      expectedToken: token,
+      allowUnauthenticated: true,
       origin: 'https://evil.example',
     })
     expect(decision.allowed).toBe(false)
@@ -356,6 +397,33 @@ describe('bridge 真实 HTTP 鉴权（0.0.0.0 绑定，模拟局域网暴露）'
   test('携带正确 token → 通过', async () => {
     const res = await request(port, { headers: { [BRIDGE_TOKEN_HEADER]: token }, body: '{}' })
     expect(res.status).toBe(200)
+  })
+})
+
+describe('bridge 无鉴权 LAN 模式（0.0.0.0 + allowUnauthenticated）', () => {
+  let server: http.Server
+  let port = 0
+
+  beforeAll(async () => {
+    const started = await startBridge('0.0.0.0', null, true)
+    server = started.server
+    port = started.port
+  })
+
+  afterAll(() => {
+    server.close()
+  })
+
+  test('loopback 来源在无鉴权模式下仍走 token 判定（0.0.0.0 绑定无 token → 401）', async () => {
+    // 无鉴权分支只作用于「非 loopback 来源」；loopback 来源仍按 token/本机直连判定，
+    // 而 0.0.0.0 绑定 + 无 token 属于「绑定非 loopback」，必须 401。
+    const res = await request(port, { body: '{}' })
+    expect(res.status).toBe(401)
+  })
+
+  test('浏览器 Origin 仍被拒绝（403）', async () => {
+    const res = await request(port, { headers: { origin: 'https://evil.example' }, body: '{}' })
+    expect(res.status).toBe(403)
   })
 })
 
