@@ -385,8 +385,10 @@ describe('testing 阶段（P1 Sprint B：GWT 验收 + 裁判判定闭环）', ()
 
   test('testing 约束含映射前提（先读 08_APP 实码提 data-ai-id）与透明 skip 语义；不含自由 JS op（v0.17.63）', () => {
     const constraints = getPhaseNode('quick', 'testing')!.constraints.join('\n')
-    expect(constraints).toContain('先 Read 08_APP/index.html')
-    expect(constraints).toContain('禁止臆造 selector')
+    expect(constraints).toContain('先读architecture.md及engineering.json')
+    expect(constraints).toContain('从实际HTML及引用代码提取data-ai-id')
+    expect(constraints).toContain('独立核验真实对象和行为检查')
+    expect(constraints).toContain('禁止臆造selector')
     expect(constraints).toContain('unmapped')
     expect(constraints).toContain('禁止严格时刻断言')
     expect(constraints.includes('eval')).toBe(false) // 自由 JS op 已移除（AC G-001/G-002）
@@ -512,6 +514,37 @@ describe('W23 路由脏缓存（getRoute 比对 getConfigGeneration 重建）', 
       expect(planningDefault?.model).toBe('deepseek-flash')
     } finally {
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+
+describe('Given quick 或 iterative When 架构师接单', () => {
+  test('Then 交付运行和测试架构不可因精简模式省略', () => {
+    for (const mode of ['quick', 'iterative'] as const) {
+      const constraints = getPhaseNode(mode, 'architecture')!.constraints.join('\n')
+      for (const required of ['交付与运行', '测试架构', '真实与模拟边界', '失败回流']) {
+        expect(constraints).toContain(required)
+      }
+    }
+  })
+})
+
+describe('Given P0-5 架构师任务书注入（L1，2026-09-18）When 构建架构阶段约束', () => {
+  test('Then J1/J3/J4/J5 四件注入两变体（模版必读/Spike 派发权/T1-T3/00_SPIKES 落位）+ 知识边界条文', () => {
+    for (const mode of ['quick', 'iterative'] as const) {
+      const constraints = getPhaseNode(mode, 'architecture')!.constraints.join('\n')
+      expect(constraints).toContain('工程模版必读（J1）')
+      expect(constraints).toContain('§2 组件环境清单')
+      expect(constraints).toContain('§7 坑库')
+      expect(constraints).toContain('Spike 派发权（J3）')
+      expect(constraints).toContain('Spike 触发判据（J4')
+      expect(constraints).toContain('T1 知识缺口')
+      expect(constraints).toContain('Spike 产物落位（J5）')
+      expect(constraints).toContain('00_SPIKES/spike-<NNN>-<slug>/')
+      expect(constraints).toContain('00_SPIKES/INDEX.md')
+      expect(constraints).toContain('知识边界硬性条文')
+      expect(constraints).toContain('URL+检索日期')
     }
   })
 })

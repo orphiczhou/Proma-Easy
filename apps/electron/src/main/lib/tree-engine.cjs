@@ -1559,7 +1559,13 @@ async function cmdEventAppend(args, callerSessionId) {
       }
     }
 
-    const ev = { type: opts.type, ts, meta };
+    // V10-caller-accounting (2026-12-09): event 必须落账写入者身份。
+    //   失守根因：cmdAuditGate 的「done 写入者必须是 owner」检查读 doneEvent.meta.caller_session_id，
+    //   而 cmdEventAppend 原先只写 {type,ts,meta}——全库唯一写该字段的是 cmdCommunicationLog，
+    //   导致审计检查因 callerOfDone 恒 undefined 而永久短路（借身份防护形同虚设）。
+    //   修复：caller 作为事件的一等字段落账（不依赖调用方是否在 meta 里自报）。
+    //   兼容：CLI/测试不传 callerSessionId 时写 null，审计侧按「未声明」处理（保持既有跳过语义）。
+    const ev = { type: opts.type, ts, meta, caller_session_id: callerSessionId || null };
     // V10-timestamp-monotonic: ts 必须 ≥ leaf.created_at、≤ now+60s、≥ 上一条 event ts。
     //   spec §三 V10-timestamp-monotonic：堵时间倒挂（攻击者用旧 ts 让 done event 出现在 alignment 之前，
     //   绕过 A7 时序硬约束）。
@@ -1602,14 +1608,14 @@ async function cmdEventAppend(args, callerSessionId) {
     leaf.last_event_ts = ts;
     // V10-status-event-sync: done event 写入时强制同步 status=done。
     //   spec §三 V10-status-event-sync：堵 status=active 但 last_event=done 不同步。
-    //   原代码只更新 last_event_type/ts，status 与 event 可能脱节（攻击者只写 done event 不调 set-status done）。
+    //
+    // ⚠️ W25 评估记录（2026-12-09）：曾尝试删除本同步（对齐 dsh 的「done event 只写 runtime.state」），
+    //   结果 6 个既有测试与存量树全线破——多数流程（含 root trust-anchor 取信、B 背书 A 链）
+    //   都隐式依赖「done event ⇒ status=done」。回退为保留同步。
+    //   绕过闸门的风险改为**可检测**：collectValidateIssues 新增 done_without_gate 检查
+    //   （status=done 但 milestone 未全部 audit_pass 或 audit_gate≠pass → 报 issue）。
+    //   这样既不破兼容，也让「拿 status 但没过闸」的树在 tree_validate 时暴露。
     if (opts.type === 'done' && leaf.status !== 'done') {
-      // 注意：leaf.set-status done 还要校验 milestones/deliverables/audit_gate 等前置条件；
-      // 这里只做"event→status 单向同步"，不绕过 cmdLeafSetStatus 的硬约束（status=done 是结果，不是入口）。
-      // 风险：worker 通过 done event 直接拿到 status=done 绕过 set-status done 校验。
-      // 决策（V10 spec）：done event 自身已有 self_check schema 硬约束（A5），且 cmdAuditGate A7 要求 pass 前先有 done event；
-      // 这里同步 status=done 是为了让 collectValidateIssues 能正确检测"status/event 不同步"。
-      // 真正的"done 准入"仍由 cmdLeafSetStatus 的 milestones/deliverables 校验把关（worker done 必经此路径）。
       leaf.status = 'done';
     }
     // V10-trust-anchor: root 写 done event 时自动升级 audit_gate='pass'（root 自审）。
@@ -2182,6 +2188,30 @@ function collectValidateIssues(state) {
         detail: `status="done" but no 'done' event in events[] (cmdLeafSetStatus V10 gate should have blocked this; legacy data needs migrate).`
       });
     }
+    // W25-fix (2026-12-09)：done_without_gate —— 拿 status=done 但没过验收闸的树必须暴露。
+    //   失守背景：done event 会同步 status=done（上段），而这步**不跑** cmdLeafSetStatus 的四道闸
+    //   （milestones 非空 / 每个 milestone audit_pass=true / expect_outputs 真落盘 / audit_gate=pass）。
+    //   实测后果：nj04f7b 的 A-worker status=done 而三个 milestone 的 audit_pass 全为 null、
+    //   audit_gate=required，树已“完成”但没有验收，而旧 validate 报 0 issue（盲区）。
+    //   root 豁免：root 是信任锚（无上游 auditor，靠 trust-anchor 自审）。
+    if (leaf.status === 'done' && leaf.role !== 'root') {
+      const ms = Array.isArray(leaf.milestones) ? leaf.milestones : [];
+      const badMs = ms.filter((m) => !m || m.audit_pass !== true).map((m) => m?.id ?? '?');
+      const gateVerdict = leaf.audit_gate && leaf.audit_gate.verdict;
+      const gateOk = gateVerdict === 'pass' || gateVerdict === 'skip';
+      if (ms.length === 0 || badMs.length > 0 || !gateOk) {
+        const why = [
+          ms.length === 0 ? 'no milestones' : '',
+          badMs.length > 0 ? `milestones not audit_pass: ${badMs.join(',')}` : '',
+          !gateOk ? `audit_gate verdict="${gateVerdict ?? 'missing'}"` : '',
+        ].filter(Boolean).join('; ')
+        issues.push({
+          type: 'done_without_gate',
+          leaf_id: id,
+          detail: `status="done" but acceptance gate not satisfied (${why}). A done event syncs status without running the hard gates; run tree_milestone_set_result (independent auditor) + tree_audit_gate, then tree_leaf_set_status done to re-verify.`
+        })
+      }
+    }
   }
 
   return issues;
@@ -2336,8 +2366,12 @@ async function cmdAuditGate(args, callerSessionId) {
       }
       // Bug A 修复：验证 done event 的写入者身份
       //   失守根因：原 hasDone 只检查存在性，不检查 caller_session_id，导致 commander 代写的 done 也能通过审计。
-      //   修复：检查 done event.meta.caller_session_id 是否等于 leaf.session_id（leaf 自己写的才算）。
-      const callerOfDone = doneEvent.meta && doneEvent.meta.caller_session_id;
+      //   修复：检查 done event 的 caller_session_id 是否等于 leaf.session_id（leaf 自己写的才算）。
+      // V10-caller-accounting (2026-12-09)：优先读事件顶层字段（引擎自动落账，不可伪造），
+      //   meta.caller_session_id 仅作为存量事件兼容回调。两者都缺 → 视为未声明（跳过，保持旧行为）。
+      const callerOfDone = doneEvent.caller_session_id
+        || (doneEvent.meta && doneEvent.meta.caller_session_id)
+        || null;
       if (callerOfDone && callerOfDone !== leaf.session_id) {
         throw new TreeStateError(
           E_BORROWED_IDENTITY,
@@ -2600,6 +2634,69 @@ async function cmdNudgeReset(args) {
     result = { leaf_id, nudge_count: 0, from_count };
   });
   return result;
+}
+
+// ============================================================
+// 工具: Communication（v0.17.133，蓝图 proma_agent_next_steps_guide1 §4.1/§4.2）
+// ============================================================
+// 跨会话通信日志：记录 caller→target 的调度活动并刷新 target last_event_ts。
+// 与 event 流解耦——event 是治理语义（done/blocked/audit...），communication 是
+// 指挥官调度可观测性（send_message 后的留痕），供心跳巡检与审计取证。
+
+async function cmdCommunicationLog(args, callerSessionId) {
+  const { positional, opts } = parseArgs(args);
+  const tree_id = positional[0];
+  assertTreeExists(tree_id);
+  if (!opts.to) throw new TreeStateError(E_SCHEMA_INVALID, '--to <leaf_id> is required');
+
+  const ts = nowIso();
+  let entry = null;
+  await withLock(tree_id, () => {
+    const state = readState(tree_id);
+    const target = state.leaves[opts.to];
+    if (!target) {
+      throw new TreeStateError(E_LEAF_NOT_FOUND, `target leaf "${opts.to}" not found`);
+    }
+    if (!Array.isArray(state.communication_log)) state.communication_log = [];
+    entry = {
+      ts,
+      from_leaf: opts.from || null,
+      caller_session_id: callerSessionId || null,
+      to_leaf: opts.to,
+      target_session_id: target.session_id || null,
+      summary: opts.summary || '',
+    };
+    state.communication_log.push(entry);
+    target.last_event_ts = ts;
+    writeState(tree_id, state);
+  });
+  return { logged: entry };
+}
+
+async function cmdCommunicationList(args) {
+  const { positional, opts } = parseArgs(args);
+  const tree_id = positional[0];
+  assertTreeExists(tree_id);
+  const state = readState(tree_id);
+  let logs = Array.isArray(state.communication_log) ? state.communication_log : [];
+  if (opts.leaf) {
+    logs = logs.filter((item) => item.to_leaf === opts.leaf || item.from_leaf === opts.leaf);
+  }
+  const limit = opts.n ? Math.max(1, parseInt(opts.n, 10) || 50) : 50;
+  return { count: logs.length, logs: logs.slice(-limit) };
+}
+
+async function dispatchCommunication(args, callerSessionId) {
+  if (args.length === 0) {
+    throw new TreeStateError(E_SCHEMA_INVALID, 'communication requires a subcommand: log | list');
+  }
+  const [sub, ...rest] = args;
+  switch (sub) {
+    case 'log': return await cmdCommunicationLog(rest, callerSessionId);
+    case 'list': return await cmdCommunicationList(rest);
+    default:
+      throw new TreeStateError(E_UNKNOWN, `unknown communication subcommand "${sub}". Available: log | list`);
+  }
 }
 
 async function dispatchAudit(args, callerSessionId) {
@@ -3386,6 +3483,10 @@ async function dispatch(cmd, args, callerSessionId) {
     case 'segment':
       return await dispatchSegment(args);
 
+    // Communication（v0.17.133）— 跨会话通信日志（caller→target 留痕 + 刷新 target last_event_ts）
+    case 'communication':
+      return await dispatchCommunication(args, callerSessionId);
+
     // TAO (v0.2.2) — 天道审计门 + 鞭策
     // V10-self-audit-forbidden-v2: dispatchAudit 透传 callerSessionId 给 cmdAuditGate（其他子命令忽略）
     case 'audit':
@@ -3402,7 +3503,7 @@ async function dispatch(cmd, args, callerSessionId) {
       return cmdHelp(args);
 
     default:
-      throw new TreeStateError(E_UNKNOWN, `unknown command "${cmd}". Available: init, backup, restore, validate, migrate, leaf, milestone, event, drift, heartbeat, segment, audit, nudge, tree, help. Call mcp__tree__tree_help('full_guide') for usage.`);
+      throw new TreeStateError(E_UNKNOWN, `unknown command "${cmd}". Available: init, backup, restore, validate, migrate, leaf, milestone, event, drift, heartbeat, segment, communication, audit, nudge, tree, help. Call mcp__tree__tree_help('full_guide') for usage.`);
   }
 }
 

@@ -1,7 +1,7 @@
 /**
  * 树形会话执行体系 MCP 工具（mcp__tree__*）
  *
- * 包装层：将 tree-engine.cjs 的 27 个命令 + 1 个 help 元工具暴露为 Pi custom tools。
+ * 包装层：将 tree-engine.cjs 的命令集 + 1 个 help 元工具暴露为 Pi custom tools。
  * 引擎逻辑（状态文件管理、DbC 硬约束、V10 加固）全部保留在 tree-engine.cjs 中。
  *
  * 移植自 proma-patches 项目的 createTreeMcpServer。
@@ -46,7 +46,7 @@ function jsonToolResult(payload: unknown): AgentToolResult<unknown> {
  * 定位工作区的 .context/trees/ 目录。
  * 移植自 proma-patches 的 findTreesDirForWorkspace，但用 config-paths.ts 的函数。
  */
-function findTreesDir(workspaceSlug?: string): { treesDir: string; workspaceRoot: string } | null {
+export function findTreesDir(workspaceSlug?: string): { treesDir: string; workspaceRoot: string } | null {
   const slug = workspaceSlug || 'default'
   const wsRoot = getAgentWorkspacePath(slug)
   try {
@@ -72,27 +72,62 @@ function findTreesDir(workspaceSlug?: string): { treesDir: string; workspaceRoot
 }
 
 /**
+ * 定位 trees 目录（宽松模式）：仅用于需要「自建目录」或「纯文档」的命令（init / help）。
+ *
+ * 与 findTreesDir 的差异：当 `.context/trees/` 尚不存在时，返回待建候选路径（而非 null），
+ * 由引擎 cmdInit 的 fs.mkdirSync 自行创建；workspace 根本身不存在时仍返回 null（拒绝）。
+ */
+export function resolveTreesDirLoose(workspaceSlug?: string): { treesDir: string; workspaceRoot: string } | null {
+  const slug = workspaceSlug || 'default'
+  const wsRoot = getAgentWorkspacePath(slug)
+  try {
+    if (!fs.existsSync(wsRoot) || !fs.statSync(wsRoot).isDirectory()) return null
+  } catch {
+    return null
+  }
+
+  const candidates = [
+    path.join(wsRoot, 'workspace-files', '.context', 'trees'),
+    path.join(wsRoot, '.context', 'trees'),
+  ]
+  for (const dir of candidates) {
+    try {
+      if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) {
+        return { treesDir: dir, workspaceRoot: wsRoot }
+      }
+    } catch {
+      /* continue */
+    }
+  }
+  // 都不存在：返回待建路径，引擎 init 会 mkdirSync（help 为纯文档命令，不触碰该目录）。
+  return { treesDir: candidates[0]!, workspaceRoot: wsRoot }
+}
+
+/**
  * 调用 tree-engine 执行命令。
  * 每次 call 前按 workspace 重设 TREES_ROOT（引擎模块级可变状态；主进程 JS 单线程，MCP 调用串行）。
  */
-async function callTree(
+export async function callTree(
   workspaceSlug: string | undefined,
   args: string[],
   callerSessionId?: string,
 ): Promise<Record<string, unknown>> {
-  const ws = findTreesDir(workspaceSlug)
+  const [cmd, ...rest] = args
+  if (!cmd) {
+    return { ok: false, error: { code: 'E_SCHEMA_INVALID', msg: 'no tree command given' } }
+  }
+  // init 需要自建 .context/trees/（引擎 cmdInit 会 mkdirSync），help 是纯文档命令，
+  // 二者都不得被「目录不存在」提前拦截；其余命令要求目录已存在（严格语义）。
+  const needsLoose = cmd === 'init' || cmd === 'help'
+  const ws = needsLoose ? resolveTreesDirLoose(workspaceSlug) : findTreesDir(workspaceSlug)
   if (!ws) {
     return {
       ok: false,
       error: {
         code: 'E_NO_TREES_DIR',
-        msg: `workspace "${workspaceSlug ?? 'default'}" has no .context/trees/. Use tree_init to create one.`,
+        msg: `workspace "${workspaceSlug ?? 'default'}" 尚无可用的 trees 目录且无法推断，请确认工作区路径存在。`,
       },
     }
-  }
-  const [cmd, ...rest] = args
-  if (!cmd) {
-    return { ok: false, error: { code: 'E_SCHEMA_INVALID', msg: 'no tree command given' } }
   }
   return treeEngine.run(cmd, rest, ws.treesDir, callerSessionId)
 }
@@ -357,6 +392,39 @@ export function buildPiTreeTools(sdk: PiSdk, ctx: TreeToolsContext): ToolDefinit
       desc: '列出事件。',
       params: { tree_id: Type.String(), leaf_id: Type.Optional(Type.String()), type: Type.Optional(Type.String()) },
       argBuilder: (a) => ['event', 'list', a.tree_id as string, ...(a.leaf_id ? ['--leaf', a.leaf_id as string] : []), ...(a.type ? ['--type', a.type as string] : [])],
+      readOnly: true,
+    },
+
+    // ---- Communication（v0.17.133：跨会话通信日志）----
+    {
+      name: 'tree_log_communication',
+      desc: '记录跨会话通信日志（send_message 调用后记录 caller→target 活动并刷新 target last_event_ts）。',
+      params: {
+        tree_id: Type.String(),
+        from_leaf: Type.Optional(Type.String()),
+        to_leaf: Type.String(),
+        summary: Type.Optional(Type.String()),
+      },
+      argBuilder: (a) => [
+        'communication', 'log', a.tree_id as string,
+        '--to', a.to_leaf as string,
+        ...(a.from_leaf ? ['--from', a.from_leaf as string] : []),
+        ...(a.summary ? ['--summary', a.summary as string] : []),
+      ],
+    },
+    {
+      name: 'tree_communication_list',
+      desc: '列出树内跨会话通信日志。',
+      params: {
+        tree_id: Type.String(),
+        leaf_id: Type.Optional(Type.String()),
+        limit: Type.Optional(Type.Number()),
+      },
+      argBuilder: (a) => [
+        'communication', 'list', a.tree_id as string,
+        ...(a.leaf_id ? ['--leaf', a.leaf_id as string] : []),
+        ...(a.limit ? ['-n', String(a.limit)] : []),
+      ],
       readOnly: true,
     },
   ]

@@ -1,4 +1,5 @@
 import type { ProviderType } from './channel'
+import type { NanjuDelegationSlot } from './nanju'
 
 /**
  * Agent 相关类型定义
@@ -788,6 +789,19 @@ export interface AgentSessionMeta {
   automationGraduated?: boolean
   /** 父 Agent 会话 ID（该会话由父 Agent 委派创建时标记） */
   parentSessionId?: string
+  /**
+   * 纯展示用的父会话 ID（2026-12-09，W25-会话树）。
+   *
+   * 专用于「inline 委派」与「树节点会话」——它们应该显示在父会话下面（侧栏会话树），
+   * 但**不能**写 parentSessionId + sourceDelegationId：
+   *   `isDelegationChildSession()`（nanju-router-gate.ts:517-524）用 sourceDelegationId 给
+   *   「L2 委派子会话」豁免 W19 未绑定写保护（可跨阶段写项目目录）。给 AC 审计会话补
+   *   sourceDelegationId 等于让攻防子会话获得项目写权限。
+   *
+   * 语义边界：仅供侧栏树构建（`parentSessionId ?? delegationParentSessionId`），
+   * **不参与**任何权限/写面/归档级联判定。
+   */
+  delegationParentSessionId?: string
   /** 根 Agent 会话 ID（多层委派时用于追溯；当前仅允许一层，预留字段） */
   rootSessionId?: string
   /** 来源委派任务 ID（由 collaboration 工具生成，用于父子会话关联） */
@@ -800,6 +814,12 @@ export interface AgentSessionMeta {
   delegationDepth?: number
   /** 委派目标摘要，便于 UI 展示和追溯 */
   delegationGoal?: string
+  /**
+   * W-B B2：委派槽位（内部 producer 写入的权威身份；非工具公开入参）。
+   * 由 nanju-router-prompt.resolvePhaseDelegationSlots 产出、startDelegation 写入，
+   * gate 据此判定 author/ac-* /visual-validator 而不再依赖 title 文本猜测。
+   */
+  delegationSlot?: NanjuDelegationSlot
   /**
    * v2.4 自动补完需求（D7 §4）：该会话是 nanju_clarify_proxy 创建的代理子会话。
    * 仅 inline 代理委派写入（最小集，不写 sourceDelegationId）；路由门禁据此走
