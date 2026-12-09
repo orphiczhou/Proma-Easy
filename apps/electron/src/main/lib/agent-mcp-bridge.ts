@@ -23,6 +23,11 @@
  * 4. 浏览器 Origin 请求一律拒绝（403）：仅删 CORS 头并不足以阻止网页用 no-cors POST
  *    触发副作用（读不到响应但请求已执行），所以只要带 Origin 就直接拦下；
  *    本地 CLI / node:http.request / MCP stdio 桥均不带 Origin，不受影响。
+ * 5. 显式无鉴权 LAN 模式（用户 2026-12-08 裁决）：仅当同时设置
+ *    `PROMA_BRIDGE_ALLOW_UNAUTHENTICATED=1` 与 `PROMA_BRIDGE_HOST=0.0.0.0` 时生效，
+ *    且只对非 loopback 来源放行（loopback 仍走 token / 本机直连判定）；Origin 拦截仍然生效。
+ *    命中无鉴权放行时打印审计日志（remote IP + tool name），事后可追溯。
+ *    这是高风险 opt-in：LAN 内任何设备都能调用会话工具，默认永不开启。
  */
 
 import * as http from 'node:http'
@@ -171,6 +176,8 @@ export interface BridgeAuthInput {
   expectedToken: string | null
   /** 请求的 Origin 头（浏览器跨源请求才带；CLI / node:http.request 不带） */
   origin?: string | null
+  /** 显式关闭 token 鉴权（PROMA_BRIDGE_ALLOW_UNAUTHENTICATED=1）；Origin 拦截仍生效 */
+  allowUnauthenticated?: boolean
 }
 
 export interface BridgeAuthDecision {
@@ -190,12 +197,20 @@ export interface BridgeAuthDecision {
  * 2. 带 token 且与本地 token 相等 → 放行；
  * 3. 带 token 但不等 → 401（任何来源，含 loopback）；
  * 4. 不带 token：来源与绑定均为 loopback → 放行（本机直连兼容）；
- * 5. 不带 token 且来源或绑定任一非 loopback → 401。
+ * 5. 不带 token 且来源或绑定任一非 loopback → 401；
+ * 6. `allowUnauthenticated` 为 true 且来源非 loopback（显式 opt-in）→ 跳过 token 校验放行，
+ *    但仍受第 1 条 Origin 拦截；loopback 来源不受此分支影响，继续走下方 token/loopback 判定。
  */
 export function evaluateBridgeAuth(input: BridgeAuthInput): BridgeAuthDecision {
   // 浏览器跨源请求一定带 Origin；本地 CLI、node:http.request、MCP stdio 桥都不带
   if (input.origin && input.origin.trim()) {
     return { allowed: false, status: 403, reason: '拒绝浏览器 Origin 请求' }
+  }
+
+  // 无鉴权分支只作用于「非 loopback 来源」：LAN 设备（如 192.168.x.x）显式 opt-in 时放行；
+  // loopback 来源仍走下方 token / 本机直连判定，不因该开关放宽本机语义。
+  if (input.allowUnauthenticated && !isLoopbackAddress(input.remoteAddress)) {
+    return { allowed: true }
   }
 
   const provided = input.providedToken?.trim() || null
@@ -224,11 +239,13 @@ export interface BridgeServerOptions {
   instanceName: string
   /** 本地共享 token；null 表示未初始化 */
   token: string | null
+  /** 显式关闭 token 鉴权（PROMA_BRIDGE_ALLOW_UNAUTHENTICATED=1） */
+  allowUnauthenticated?: boolean
 }
 
 /** 创建并监听 bridge HTTP server（不依赖 Electron 环境，可直接单测） */
 export function createBridgeHttpServer(options: BridgeServerOptions): Promise<http.Server> {
-  const { handlers, host, instanceName, token } = options
+  const { handlers, host, instanceName, token, allowUnauthenticated } = options
 
   return new Promise((resolve, reject) => {
     // 实际监听端口（port=0 时由系统分配），用于 /get_instance_info 回报
@@ -242,6 +259,7 @@ export function createBridgeHttpServer(options: BridgeServerOptions): Promise<ht
         bindHost: host,
         expectedToken: token,
         origin: typeof req.headers.origin === 'string' ? req.headers.origin : null,
+        allowUnauthenticated,
       })
       if (!decision.allowed) {
         log(`拒绝请求 ${req.method ?? ''} ${req.url ?? ''}（${decision.reason ?? 'unauthorized'}）`)
@@ -258,6 +276,11 @@ export function createBridgeHttpServer(options: BridgeServerOptions): Promise<ht
       }
 
       const urlPath = (req.url ?? '/').slice(1).split('?')[0]
+
+      // 审计：无鉴权 LAN 放行必须留痕（remote IP + tool name），否则事后无法追溯谁调了什么。
+      if (allowUnauthenticated && !isLoopbackAddress(req.socket.remoteAddress)) {
+        log(`[AUDIT] 无鉴权 LAN 放行 remote=${req.socket.remoteAddress} method=${req.method ?? ''} tool=${urlPath || '(root)'}`)
+      }
 
       // 实例发现
       if (req.method === 'GET' && urlPath === 'get_instance_info') {
@@ -313,6 +336,10 @@ export function startMcpHttpBridge(): void {
 
   const instanceName = process.env.PROMA_INSTANCE_NAME ?? (process.env.PROMA_DEV === '1' ? 'dev' : 'release')
   const bindHost = process.env.PROMA_BRIDGE_HOST ?? '127.0.0.1'
+  // 显式 opt-in：关闭 token 鉴权（Origin 拦截仍生效）。默认永不开启。
+  // 必须同时满足「PROMA_BRIDGE_ALLOW_UNAUTHENTICATED=1」与「PROMA_BRIDGE_HOST=0.0.0.0」，
+  // 防止只开其中一个开关就意外把 bridge 无鉴权暴露到 LAN。
+  const allowUnauthenticated = process.env.PROMA_BRIDGE_ALLOW_UNAUTHENTICATED === '1' && bindHost === '0.0.0.0'
 
   // token 生成失败不能让 bridge 静默裸奔：绑定 loopback 时继续（等价旧行为），
   // 绑定到非 loopback 时因 token 为 null 会导致所有外部请求 401（fail-closed）。
@@ -338,8 +365,8 @@ export function startMcpHttpBridge(): void {
 
     for (let p = PORT_START; p <= PORT_END; p++) {
       try {
-        bridgeServer = await createBridgeHttpServer({ handlers, port: p, host: bindHost, instanceName, token })
-        log(`External MCP HTTP bridge: http://${bindHost}:${p} (instance: ${instanceName}, token: ${token ? 'enabled' : 'unavailable'})`)
+        bridgeServer = await createBridgeHttpServer({ handlers, port: p, host: bindHost, instanceName, token, allowUnauthenticated })
+        log(`External MCP HTTP bridge: http://${bindHost}:${p} (instance: ${instanceName}, auth: ${allowUnauthenticated ? 'DISABLED (LAN opt-in)' : token ? 'token' : 'loopback-only'})`)
         return
       } catch (e) {
         const err = e as NodeJS.ErrnoException
