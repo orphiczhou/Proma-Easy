@@ -32,12 +32,16 @@ done
 ```
 返回里的 `instance` 字段才是权威身份。
 
-### 启动 easy（唯一可靠方式）
+### 启动 easy（实测可靠方式 = 带环境变量直启，**不要**依赖 bat）
 
 ```bash
-# 推荐：双击或用 cmd 执行（不要用 Start-Process 单传 exe，PROMA_INSTANCE 可能不继承）
-cmd //c "D:\\Proma-easy-pilot\\start-easy.bat"
-```
+# ✅ 2026-12-09 21:04 实测有效（Git Bash）：
+cd /d/Proma-easy-pilot && PROMA_INSTANCE=easy PROMA_INSTANCE_NAME=easy PROMA_DEV=1 ./Proma-white.exe > /tmp/easy-start.log 2>&1 &
+
+# ❌ 实测无效：从 Git Bash 执行 cmd //c "...start-easy.bat"，bat 里 start "PromaEasy" exe
+#    静默不产生进程（tasklist 查不到 Proma-white.exe，终端只回 prompt，无任何报错）。
+# ✅ 备选：资源管理器双击 start-easy.bat（走真实 cmd 会话，start 正常）。
+# 不要用 Start-Process 单传 exe，PROMA_INSTANCE 可能不继承。
 
 `start-easy.bat` 已固化三个变量：
 ```
@@ -109,7 +113,9 @@ C:/Users/sir_c/.proma/agent-workspaces/proma/workspace-files/
 
 ### 5.3 现在的真实进度
 
-`engineering.json` 现有 **7 个测试项**，全部 `browser-file` + `acceptance`，共 19 个绑定场景：
+`engineering.json` 现有 **7 个测试项**，全部 `browser-file` + `acceptance`，共 19 个绑定场景
+（⚠️ 2026-12-09 21:10 复核：**acc-us01 与 acc-us02 都已 pass**，同属 run `774c0085`；剩 acc-us03~07 五项。
+另：`runEngineeringSuite` **无断点续跑**，每次新 run 重跑全部 7 项、每项都要重新点批准 → 下次是 7 个框不是 5 个）：
 
 ```
 acc-us01(2) acc-us02(3) acc-us03(3) acc-us04(3) acc-us05(3) acc-us06(2) acc-us07(3)
@@ -130,7 +136,8 @@ acc-us01(2) acc-us02(3) acc-us03(3) acc-us04(3) acc-us05(3) acc-us06(2) acc-us07
 2. 侧栏找到 dispatcher 会话 `16681939`（标题「南大-fork(PRD 完成)」）
 3. **让用户逐项点「允许」**：工程测试每项执行前弹「工程测试单次执行」权限框，共 7 项。
    - 这是**真人批准**，Agent 不能代劳
-   - `acc-us01` 已过，剩 6 项
+   - `acc-us01` / `acc-us02` 已过（run 774c0085）——但 suite 无续跑，本轮仍需逐项重新批准 **7 次**
+   - 上次就是跑到 **acc-us03** 的批准框时中断（会话最后活动 10:56）
    - 批准卡片不显示时：CDP `Page.reload({ignoreCache:true})` 刷新渲染层（pending 会 backfill）
 4. 7 项全过后 → suite pass → 触发 `requiresReal` **真人见证门**（也需要用户本人确认）
 5. 见证通过 → 重新声明 `<!-- PHASE_ADVANCE: delivered -->` → `currentStage=delivered`
@@ -236,7 +243,8 @@ D:/Proma-easy-pilot/resources/
 |---|---|
 | 端口写死 | bridge 19876-19895 **动态分配**，必须探测 `get_instance_info` 确认身份 |
 | 看 `report.json` 判进度 | 工程测试 suite 全部跑完才写 report；中间进度看 `06_TESTS/evidence/<runId>/<testId>/` |
-| 用 `Start-Process` 启动 easy | `PROMA_INSTANCE` 可能不继承 → 落到 `.proma-dev` 读错 profile。用 `start-easy.bat` |
+| 用 `Start-Process` 启动 easy | `PROMA_INSTANCE` 可能不继承 → 落到 `.proma-dev` 读错 profile。用带环境变量直启（见 §二） |
+| Git Bash 跑 `cmd //c start-easy.bat` | `start` 静默不拉进程。必须 `PROMA_INSTANCE=easy PROMA_INSTANCE_NAME=easy PROMA_DEV=1 ./Proma-white.exe &` 直启 |
 | Python `print > file` 写中文 | stdout 是 GBK → 落盘 U+FFFD **不可逆**。用 `json.dumps(...).encode('utf-8')` |
 | 批准卡片不显示 | 渲染层漏挂后台会话的权限请求 → CDP `Page.reload({ignoreCache:true})`（pending 会 backfill，不丢） |
 | `.ps1` 写中文 | powershell 编码错误 → **必须纯 ASCII** |
