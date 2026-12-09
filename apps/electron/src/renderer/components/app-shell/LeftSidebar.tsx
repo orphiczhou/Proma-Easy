@@ -2813,8 +2813,15 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
         })
         if (expandedChildren) {
           // W25-会话树：递归展平任意层（含孙会话）
-          for (const { item: childNode, depth } of flattenChildItems(item.children)) {
-            if (childNode.truncatedChildCount) {
+          // W26：改为逐层按需展开（每个子节点自带折叠按钮 + 下属数）
+          const isNodeExpanded = (node: AgentSessionTreeItem): boolean => (
+            expandedDelegationParentIds.has(node.session.id)
+            || (treeContainsSessionId(node, activeSessionId)
+              && node.session.id !== activeSessionId
+              && !collapsedDelegationParentIds.has(node.session.id))
+          )
+          for (const { item: childNode, depth, truncated } of collectExpandedChildRows(item.children, 0, isNodeExpanded)) {
+            if (truncated) {
               rows.push({
                 id: `agent-archived-trunc-${childNode.session.id}-${depth}`,
                 estimateSize: 22,
@@ -2829,6 +2836,8 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
               })
               continue
             }
+            const childChildCount = childNode.childSessions.length
+            const childExpanded = isNodeExpanded(childNode)
             rows.push({
               id: `agent-archived-child-${childNode.session.id}`,
               estimateSize: 34,
@@ -2843,6 +2852,14 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
                     agentIndicatorMap={agentIndicatorMap}
                     relativeTimeNow={relativeTimeNow}
                     workspaceName={childNode.session.workspaceId ? workspaceNameMap.get(childNode.session.workspaceId) : undefined}
+                    delegationSummary={childChildCount > 0
+                      ? {
+                        total: childChildCount,
+                        completed: countCompletedDelegatedChildren(childNode.childSessions),
+                        expanded: childExpanded,
+                        onToggle: () => handleToggleDelegationParent(childNode.session.id, childExpanded),
+                      }
+                      : undefined}
                     onSelect={handleSelectAgentSession}
                     onRequestDelete={handleRequestDelete}
                     onRequestMove={handleRequestMove}
@@ -2921,8 +2938,15 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
 
       if (childCount > 0 && expandedChildren) {
         // W25-会话树：递归展平任意层（含孙会话）
-        for (const { item: childNode, depth } of flattenChildItems(item.children)) {
-          if (childNode.truncatedChildCount) {
+        // W26：改为逐层按需展开（每个子节点自带折叠按钮 + 下属数）
+        const isNodeExpanded = (node: AgentSessionTreeItem): boolean => (
+          expandedDelegationParentIds.has(node.session.id)
+          || (treeContainsSessionId(node, activeSessionId)
+            && node.session.id !== activeSessionId
+            && !collapsedDelegationParentIds.has(node.session.id))
+        )
+        for (const { item: childNode, depth, truncated } of collectExpandedChildRows(item.children, 0, isNodeExpanded)) {
+          if (truncated) {
             rows.push({
               id: `agent-trunc-${childNode.session.id}-${depth}`,
               estimateSize: 22,
@@ -2937,6 +2961,8 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
             })
             continue
           }
+          const childChildCount = childNode.childSessions.length
+          const childExpanded = isNodeExpanded(childNode)
           rows.push({
             id: `agent-child-${childNode.session.id}`,
             estimateSize: 34,
@@ -2954,6 +2980,14 @@ export function LeftSidebar({ width, noTransition }: LeftSidebarProps): React.Re
                   agentIndicatorMap={agentIndicatorMap}
                   relativeTimeNow={relativeTimeNow}
                   workspaceName={isAutomationGroup && childNode.session.workspaceId ? workspaceNameMapForRow?.get(childNode.session.workspaceId) : undefined}
+                  delegationSummary={childChildCount > 0
+                    ? {
+                      total: childChildCount,
+                      completed: countCompletedDelegatedChildren(childNode.childSessions),
+                      expanded: childExpanded,
+                      onToggle: () => handleToggleDelegationParent(childNode.session.id, childExpanded),
+                    }
+                    : undefined}
                   onSelect={handleSelectAgentSession}
                   onRequestDelete={handleRequestDelete}
                   onRequestMove={handleRequestMove}
@@ -4523,6 +4557,13 @@ interface DelegatedChildSessionItemProps {
   agentIndicatorMap: Map<string, SessionIndicatorStatus>
   relativeTimeNow: number
   workspaceName?: string
+  /** W26：子层也要有折叠按钮 + 下属数（与第一层同一套 UI），含孙会话时由调用方传入 */
+  delegationSummary?: {
+    total: number
+    completed: number
+    expanded: boolean
+    onToggle: () => void
+  }
   onSelect: (id: string, title: string) => void
   onRequestDelete: (id: string) => void
   onRequestMove: (id: string) => void
@@ -4533,11 +4574,41 @@ interface DelegatedChildSessionItemProps {
 }
 
 /**
+ * W26：逐层按需展开的递归遍历（替代 flattenChildItems 的「一次性全展」）。
+ *
+ * 与 flattenChildItems 的差别：只有节点自身的 isExpanded(node) 为真时才下钻它的 children，
+ * 于是二层及以下节点也能各自折叠/展开，而不是由 root 一次性拍平全部层级。
+ * 虚拟列表仍拿扁平数组，不引入嵌套 DOM。
+ */
+function collectExpandedChildRows(
+  items: AgentSessionTreeItem[],
+  startDepth: number,
+  isExpanded: (item: AgentSessionTreeItem) => boolean,
+): Array<{ item: AgentSessionTreeItem; depth: number; truncated: boolean }> {
+  const out: Array<{ item: AgentSessionTreeItem; depth: number; truncated: boolean }> = []
+  const walk = (list: AgentSessionTreeItem[], depth: number): void => {
+    for (const node of list) {
+      out.push({ item: node, depth, truncated: false })
+      if (node.children.length > 0 && isExpanded(node)) walk(node.children, depth + 1)
+      if (node.truncatedChildCount) {
+        // 占位行：由调用方渲染「另有 N 个未显示」注记（不静默丢弃）
+        out.push({ item: node, depth: depth + 1, truncated: true })
+      }
+    }
+  }
+  walk(items, startDepth)
+  return out
+}
+
+/**
  * 把递归子树拍平成「一行一节点 + 深度」，供虚拟列表使用。
  *
  * 2026-12-09（W25-会话树）：侧栏原先只有两层（root + childSessions），孙会话（如 AC 审计的
  * 再下一层）既不入 roots 也不入 childSessions，会被静默丢弃。现改为任意层递归。
  * 注：虚拟列表要求扁平数组，所以不能直接递归渲染组件。
+ *
+ * W26：主渲染已改用 collectExpandedChildRows（支持逐层折叠），本函数保留供
+ * 「只判断子孙里有没有 active」等不需要逐层状态的场景使用。
  */
 function flattenChildItems(
   items: AgentSessionTreeItem[],
@@ -4567,6 +4638,7 @@ const DelegatedChildSessionItem = React.memo(function DelegatedChildSessionItem(
   agentIndicatorMap,
   relativeTimeNow,
   workspaceName,
+  delegationSummary,
   onSelect,
   onRequestDelete,
   onRequestMove,
@@ -4584,6 +4656,7 @@ const DelegatedChildSessionItem = React.memo(function DelegatedChildSessionItem(
       active={session.id === activeSessionId}
       indicatorStatus={status}
       disableMiniMap={!sessionHoverPreviewEnabled}
+      delegationSummary={delegationSummary}
       relativeTimeNow={relativeTimeNow}
       workspaceName={workspaceName}
       onSelect={onSelect}
@@ -5004,6 +5077,13 @@ const AgentProjectGroupItem = React.memo(function AgentProjectGroupItem({
         const activeChildVisible = !!activeSessionId && flattenChildItems(item.children).some(({ item: n }) => n.session.id === activeSessionId)
                 const expandedChildren = expandedDelegationParentIds.has(item.session.id)
                   || (activeChildVisible && !collapsedDelegationParentIds.has(item.session.id))
+                // W26：逐层折叠判定（与上面两处渲染点保持一致）
+                const isNodeExpanded = (node: AgentSessionTreeItem): boolean => (
+                  expandedDelegationParentIds.has(node.session.id)
+                  || (treeContainsSessionId(node, activeSessionId)
+                    && node.session.id !== activeSessionId
+                    && !collapsedDelegationParentIds.has(node.session.id))
+                )
 
                 return (
                   <div key={item.session.id} className="flex flex-col gap-0.5">
@@ -5036,8 +5116,9 @@ const AgentProjectGroupItem = React.memo(function AgentProjectGroupItem({
                     {childCount > 0 && expandedChildren && (
                       <div className="ml-3 border-l border-foreground/10 pl-2 flex flex-col gap-0.5">
                         {/* W25-会话树：递归展平任意层（含孙会话）；truncatedChildCount 渲染注记行不静默丢弃 */}
-                        {flattenChildItems(item.children).map(({ item: childNode, depth }) => (
-                          childNode.truncatedChildCount ? (
+                        {/* W26：改为逐层按需展开（每个子节点自带折叠按钮 + 下属数） */}
+                        {collectExpandedChildRows(item.children, 0, isNodeExpanded).map(({ item: childNode, depth, truncated }) => (
+                          truncated ? (
                             <div
                               key={`trunc-${childNode.session.id}-${depth}`}
                               className="text-[11px] text-muted-foreground/70 px-2 py-0.5"
@@ -5053,6 +5134,14 @@ const AgentProjectGroupItem = React.memo(function AgentProjectGroupItem({
                                 agentIndicatorMap={agentIndicatorMap}
                                 relativeTimeNow={relativeTimeNow}
                                 workspaceName={isAutomationGroup && childNode.session.workspaceId ? workspaceNameMap?.get(childNode.session.workspaceId) : undefined}
+                                delegationSummary={childNode.childSessions.length > 0
+                                  ? {
+                                    total: childNode.childSessions.length,
+                                    completed: countCompletedDelegatedChildren(childNode.childSessions),
+                                    expanded: isNodeExpanded(childNode),
+                                    onToggle: () => onToggleDelegationParent(childNode.session.id, isNodeExpanded(childNode)),
+                                  }
+                                  : undefined}
                                 onSelect={onSelectSession}
                                 onRequestDelete={onRequestDelete}
                                 onRequestMove={onRequestMove}
