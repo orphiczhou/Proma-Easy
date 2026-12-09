@@ -784,6 +784,163 @@ export class AgentOrchestrator {
    *   · coverage（US 缺场景）→ 回炉 testing 补场景；PRD 缺 US-xx 清单 → 指引补 PRD（需用户确认）
    * - fail 超限（≥3 次，1 首产 + 2 回炉）→ 注入人工介入提示（notify_user 语义）
    */
+  /**
+   * W27（2026-12-10）：Windows 机器观察器接线（宿主 requiresReal 证据链）。
+   *
+   * 时序（suite blocked 因「真实能力证据」缺失时调用）：
+   * 1. 一次真实批准（EngineeringRealObservation，requestSingleApproval 回调捕获 requestId）；
+   * 2. 逐 testId 读场景结构特征（06_TESTS steps.json 的 op 类型/文本池——非项目自报结论）；
+   * 3. 逐 testId runWindowsObservation（受管浏览器加载验收页 + CDP/音频管线/宿主窗口观察）；
+   * 4. 全部 attested 才逐项 registerHostObserverEvidence（all-or-nothing：机器+见证混合记录集
+   *    会使交付门 ack runIds 集合失配（real-evidence-binding-mismatch），结构上不产生混合态）；
+   * 5. 全部登记成功后发覆盖边界确认 Ask（展示 codes + 全部 runIds）→
+   *    issueBoundaryAckAfterRealConfirmation 签发交付层 ack（coverage-unverified-unacked 是
+   *    协议硬门，机器观察不消除真人边界确认）。
+   *
+   * 返回 true = 机器观察链已完整处理（登记 + ack 已签发，不再走真人见证框）；
+   * 返回 false = 任一环节未成（未批准/特征不可读/观察失败/登记被拒/边界未确认），
+   * 调用方落回既有真人见证链——registerSessionHumanWitnessEvidence 对全部 realTests 登记，
+   * 见证记录会覆盖同 testId 活跃记录，记录集回到纯见证态，ack 语义自洽。
+   */
+  private async runWindowsMachineObservation(input: {
+    sessionId: string
+    projectDir: string
+    realTests: Array<{ testId: string; target: string; covers: string[]; scenarioFiles: string[] }>
+    scope: import('./nanju-engineering-real-gate').EngineeringRealEvidenceScope
+    signal: AbortSignal
+  }): Promise<boolean> {
+    const tag = '[南大路由][W27机器观察]'
+    try {
+      const { runWindowsObservation, createWindowsObserverDeps, analyzeScenarioFeatures } =
+        require('./nanju-engineering-windows-observer') as typeof import('./nanju-engineering-windows-observer')
+      const { registerHostObserverEvidence, issueBoundaryAckAfterRealConfirmation, resolveCoverageBoundaryCodes, engineeringRealClock } =
+        require('./nanju-engineering-real-gate') as typeof import('./nanju-engineering-real-gate')
+      const { permissionService } = require('./agent-permission-service') as typeof import('./agent-permission-service')
+      const { getMainWindow } = require('./main-window-store') as typeof import('./main-window-store')
+
+      const approvalText = '【工程验收·宿主机器观察请求】以下 requiresReal 验收项需要宿主在真实设备通道上实测（'
+        + input.realTests.map((test) => test.testId).join('、') + '）：宿主将在受管浏览器加载验收页，注入受控刺激'
+        + '（真实键入探针、页面刷新、短促提示音、窗口最小化-还原，各约数秒）并读回引擎事实'
+        + '（CDP / Chromium 音频管线 / 宿主墙钟 / 视口截图）。每项观察 ≤5 分钟。拒绝则保持既有真人见证流程。'
+      let observationRequestId = ''
+      const approval = await permissionService.requestSingleApproval(
+        input.sessionId,
+        'EngineeringRealObservation',
+        { description: approvalText },
+        { signal: input.signal, toolUseID: crypto.randomUUID(), displayName: '工程验收·宿主机器观察', title: '工程验收·宿主机器观察', description: approvalText },
+        (request) => {
+          observationRequestId = request.requestId
+          this.eventBus.emit(input.sessionId, { kind: 'proma_event', event: { type: 'permission_request', request } })
+        },
+        { lifetime: 'host-task' },
+      )
+      if (approval.behavior !== 'allow' || !observationRequestId) {
+        // 协议要求 requestId 为真实请求 id（回调捕获）；拿不到时不伪造批准（fail-closed 落见证链）。
+        console.log(tag, '用户未批准机器观察（或 requestId 不可用），落回真人见证链')
+        return false
+      }
+      const approvedAt = engineeringRealClock.epochNow()
+
+      const deps = createWindowsObserverDeps({
+        controller: browserController,
+        sessionId: input.sessionId,
+        clock: engineeringRealClock,
+        findAudibleWebContents: (pageUrlPrefix) => {
+          const { webContents } = require('electron') as { webContents: typeof import('electron').webContents }
+          const normalizedPrefix = decodeURIComponent(pageUrlPrefix)
+          const hit = webContents.getAllWebContents().find((item) => {
+            if (item.isDestroyed()) return false
+            const url = item.getURL()
+            return url.startsWith(pageUrlPrefix) || decodeURIComponent(url).startsWith(normalizedPrefix)
+          })
+          return hit ?? null
+        },
+        getHostWindow: () => getMainWindow(),
+      })
+
+      const registrations: import('./nanju-engineering-real-gate').EngineeringHostObserverRegistration[] = []
+      for (const test of input.realTests) {
+        let features: import('./nanju-engineering-windows-observer').WindowsScenarioFeatures
+        try {
+          features = analyzeScenarioFeatures((test.scenarioFiles ?? []).map((file) => readFileSync(join(input.projectDir, '06_TESTS', file), 'utf-8')))
+        } catch (featureError) {
+          console.warn(tag, '场景结构特征不可读（放弃机器观察，落回真人见证链）:', test.testId, featureError instanceof Error ? featureError.message : String(featureError))
+          this.injectNanjuAssistantMessage(input.sessionId, `ℹ️ ${test.testId} 的场景文件不可读，机器观察无法选点（all-or-nothing），改走真人见证流程。`)
+          return false
+        }
+        const outcome = await runWindowsObservation(deps, {
+          testId: test.testId,
+          target: test.target,
+          covers: test.covers,
+          sessionId: input.sessionId,
+          observationRunId: 'windows-obs-' + crypto.randomUUID(),
+          approvedAt,
+          approvalRequestId: observationRequestId,
+          entryHtmlPath: join(input.projectDir, '08_APP', test.target),
+          scenarioFeatures: features,
+        })
+        console.log(tag, `${test.testId}: ${outcome.verdict}（${outcome.selectedPoints.length} 个观察点）${outcome.failures.length ? '；失败：' + outcome.failures.join('；') : ''}`)
+        if (outcome.verdict !== 'attested') {
+          this.injectNanjuAssistantMessage(input.sessionId, `ℹ️ 机器观察未全部通过（${outcome.failures.length ? '首个失败：' + outcome.failures[0]! : '未知原因'}）。按 all-or-nothing 本轮不登记机器证据，改走真人见证流程。`)
+          return false
+        }
+        registrations.push(outcome.registration)
+      }
+
+      const runIds: string[] = []
+      for (const registration of registrations) {
+        const registered = registerHostObserverEvidence(input.scope, registration)
+        if (!registered.ok) {
+          console.warn(tag, '机器观察登记被门禁拒绝（停止剩余登记，落回真人见证链）:', registered.reason, registered.message)
+          this.injectNanjuAssistantMessage(input.sessionId, `⚠️ 机器观察登记被门禁拒绝（${registered.reason}）：${registered.message}。本轮改走真人见证流程。`)
+          return false
+        }
+        runIds.push(registration.observationRunId)
+      }
+
+      const codes = resolveCoverageBoundaryCodes(input.scope, input.realTests)
+      const ackText = '【工程验收·覆盖边界确认】宿主机器观察已完成并登记 ' + runIds.length + ' 项观察证据（'
+        + input.realTests.map((test) => test.testId).join('、') + '）。按协议交付前需您确认覆盖边界与观察轮次：\n'
+        + '· 覆盖边界：' + codes.join('、') + '\n'
+        + '· 观察轮次：\n' + runIds.map((runId, index) => `  ${index + 1}. ${runId}（${registrations[index]!.testId}）`).join('\n')
+        + '\n\n确认后这些证据进入交付门校验（交付时仍有一次最终确认）；拒绝则本轮不签发边界确认收据（改走真人见证流程）。'
+      let ackRequestId = ''
+      const ackDecision = await permissionService.requestSingleApproval(
+        input.sessionId,
+        'EngineeringBoundaryAck',
+        { description: ackText },
+        { signal: input.signal, toolUseID: crypto.randomUUID(), displayName: '工程验收·覆盖边界确认', title: '工程验收·覆盖边界确认', description: ackText },
+        (request) => {
+          ackRequestId = request.requestId
+          this.eventBus.emit(input.sessionId, { kind: 'proma_event', event: { type: 'permission_request', request } })
+        },
+        { lifetime: 'host-task' },
+      )
+      if (ackDecision.behavior !== 'allow' || !ackRequestId) {
+        console.log(tag, '用户未确认覆盖边界（落回真人见证链，由见证链签发自身 ack）')
+        this.injectNanjuAssistantMessage(input.sessionId, 'ℹ️ 未确认覆盖边界，本轮机器观察证据改由真人见证流程接管。')
+        return false
+      }
+      const ackReceipt = issueBoundaryAckAfterRealConfirmation(
+        { projectId: input.scope.projectId, sessionId: input.scope.sessionId },
+        { requestId: ackRequestId, allowed: true, displayedBoundaryCodes: [...codes], displayedObservationRunIds: runIds },
+      )
+      if (!ackReceipt) {
+        console.warn(tag, '边界确认收据签发失败（落回真人见证链）')
+        this.injectNanjuAssistantMessage(input.sessionId, '⚠️ 覆盖边界确认收据签发失败，本轮改走真人见证流程。')
+        return false
+      }
+      this.injectNanjuAssistantMessage(
+        input.sessionId,
+        `✅ 宿主机器观察完成：${runIds.length} 项 requiresReal 验收已登记宿主实测证据（windows.* 观察点：走钟/键入/持久化/音频/可见性/截图），覆盖边界已确认。请重新声明 <!-- PHASE_ADVANCE: testing --> 触发 GWT 重跑——观察期门禁将按机器证据解除（不再出现真人见证框），全 pass 后即可声明交付。`,
+      )
+      return true
+    } catch (observerError) {
+      console.warn(tag, '机器观察链路异常（落回真人见证链）:', observerError instanceof Error ? observerError.message : String(observerError))
+      return false
+    }
+  }
+
   private triggerNanjuGwtRun(input: {
     workspaceSlug: string
     projectId: string
@@ -903,39 +1060,57 @@ export class AgentOrchestrator {
               const { getNanjuProjectDir } = require('./nanju-project') as typeof import('./nanju-project')
               const projectDir = getNanjuProjectDir(workspaceSlug, projectId)
               const contract = parseEngineeringContract(readFileSync(join(projectDir, '03_ARCHITECTURE/engineering.json'), 'utf-8')).contract
-              const realTests = (contract?.tests ?? []).filter((t) => t.requiresReal).map((t) => ({ testId: t.id, target: t.target, covers: t.covers }))
+              // W27：scenarioFiles 供机器观察提取场景结构特征（op 类型/文本池）；见证链忽略该字段。
+              const realTests = (contract?.tests ?? []).filter((t) => t.requiresReal).map((t) => ({ testId: t.id, target: t.target, covers: t.covers, scenarioFiles: t.scenarioFiles ?? [] }))
               if (realTests.length > 0) {
-                const { registerSessionHumanWitnessEvidence } = require('./nanju-engineering-real-gate') as typeof import('./nanju-engineering-real-gate')
                 const { peekEngineeringDeviceDetail } = require('./nanju-gwt-runner') as typeof import('./nanju-gwt-runner')
                 const { permissionService } = require('./agent-permission-service') as typeof import('./agent-permission-service')
-                const witness = await registerSessionHumanWitnessEvidence(
-                  { workspaceSlug, projectId, sessionId, projectDir, deviceDetail: peekEngineeringDeviceDetail(projectId) },
-                  realTests,
-                  async (message) => {
-                    // 与工程测试逐项批准同一机制（requestSingleApproval：dangerous 单次确认，
-                    // UI 横幅由 eventBus permission_request 渲染）；allowed 即真人见证成立。
-                    let realRequestId = ''
-                    const result = await permissionService.requestSingleApproval(
-                      sessionId,
-                      'EngineeringHumanWitness',
-                      { description: message },
-                      { signal: engineeringAbort.signal, toolUseID: crypto.randomUUID(), displayName: '真人见证工程验收行为', title: '工程验收·真人见证', description: message },
-                      (request) => {
-                        realRequestId = request.requestId
-                        this.eventBus.emit(sessionId, { kind: 'proma_event', event: { type: 'permission_request', request } })
-                      },
-                      { lifetime: 'host-task' },
-                    )
-                    // 协议要求 requestId 为真实请求 id（回调捕获）；拿不到时退合成 id 并留日志。
-                    return { allowed: result.behavior === 'allow', requestId: realRequestId || 'witness-' + crypto.randomUUID() }
-                  },
-                )
-                this.injectNanjuAssistantMessage(
-                  sessionId,
-                  witness.ok
-                    ? `✅ ${witness.message}。请重新声明 <!-- PHASE_ADVANCE: testing --> 触发 GWT 重跑（本次观察期门禁将解除，全 pass 后即可声明交付）。`
-                    : `ℹ️ ${witness.message}。`,
-                )
+                const witnessScope = { workspaceSlug, projectId, sessionId, projectDir, deviceDetail: peekEngineeringDeviceDetail(projectId) }
+                // W27（2026-12-10）：Windows 上先尝试宿主机器观察（一次真实批准 → 逐 testId 观察 →
+                // registerHostObserverEvidence 登记机器点 → 覆盖边界确认签 ack）。all-or-nothing：
+                // 任一 testId 观察失败/登记被拒/边界未确认即整体落回真人见证链——机器+见证混合记录集
+                // 会使交付门 ack runIds 集合失配，结构上不产生混合态。非 Windows 平台维持既有链路
+                // （linux 实机观察器接线另案）。
+                let machineChainCompleted = false
+                if (process.platform === 'win32') {
+                  machineChainCompleted = await this.runWindowsMachineObservation({
+                    sessionId,
+                    projectDir,
+                    realTests,
+                    scope: witnessScope,
+                    signal: engineeringAbort.signal,
+                  })
+                }
+                if (!machineChainCompleted) {
+                  const witness = await registerSessionHumanWitnessEvidence(
+                    witnessScope,
+                    realTests,
+                    async (message) => {
+                      // 与工程测试逐项批准同一机制（requestSingleApproval：dangerous 单次确认，
+                      // UI 横幅由 eventBus permission_request 渲染）；allowed 即真人见证成立。
+                      let realRequestId = ''
+                      const result = await permissionService.requestSingleApproval(
+                        sessionId,
+                        'EngineeringHumanWitness',
+                        { description: message },
+                        { signal: engineeringAbort.signal, toolUseID: crypto.randomUUID(), displayName: '真人见证工程验收行为', title: '工程验收·真人见证', description: message },
+                        (request) => {
+                          realRequestId = request.requestId
+                          this.eventBus.emit(sessionId, { kind: 'proma_event', event: { type: 'permission_request', request } })
+                        },
+                        { lifetime: 'host-task' },
+                      )
+                      // 协议要求 requestId 为真实请求 id（回调捕获）；拿不到时退合成 id 并留日志。
+                      return { allowed: result.behavior === 'allow', requestId: realRequestId || 'witness-' + crypto.randomUUID() }
+                    },
+                  )
+                  this.injectNanjuAssistantMessage(
+                    sessionId,
+                    witness.ok
+                      ? `✅ ${witness.message}。请重新声明 <!-- PHASE_ADVANCE: testing --> 触发 GWT 重跑（本次观察期门禁将解除，全 pass 后即可声明交付）。`
+                      : `ℹ️ ${witness.message}。`,
+                  )
+                }
               }
             } catch (witnessError) {
               console.warn('[南大路由] 真人见证接线异常（不阻断 blocked 语义）:', witnessError instanceof Error ? witnessError.message : String(witnessError))
